@@ -280,8 +280,14 @@ def github_read_excel(path):
         return pd.read_excel(io.BytesIO(content), sheet_name=0)
     except Exception:
         return None
-
-
+      
+# ==================== ВВОД ПАРОЛЯ ====================
+def get_settings_password():
+    try:
+        return str(st.secrets["app"]["settings_password"])
+    except Exception:
+        return None
+      
 # ==================== ЗАГРУЗКА СПРАВОЧНИКОВ ====================
 def load_settings():
     data = github_read_json(SETTINGS_FILE, dict(DEFAULT_SETTINGS))
@@ -794,142 +800,162 @@ tab_main, tab_settings = st.tabs(["🧮 Калькулятор", "⚙ Настр
 
 # ==================== ВКЛАДКА НАСТРОЙКИ ====================
 with tab_settings:
-    st.markdown("## Настройки")
-
-    # --- Базовая ставка визита ---
-    st.markdown("### Базовая ставка визита")
-    cur_rate = float(st.session_state["settings"].get("base_visit_rate", 0.0))
-    new_rate = st.number_input(
-        "Базовая ставка визита, руб",
-        min_value=0.0, value=cur_rate, step=1.0, format="%.2f",
-        key="settings_base_rate",
-    )
-    if st.button("💾 Сохранить базовую ставку"):
-        payload = json.dumps({"base_visit_rate": float(new_rate)},
-                             ensure_ascii=False, indent=2).encode("utf-8")
-        ok, msg = github_put_file(SETTINGS_FILE, payload, "Update settings.json")
-        if ok:
-            st.session_state["settings"] = {"base_visit_rate": float(new_rate)}
-            st.success("Сохранено")
-        else:
-            st.error(f"Ошибка: {msg}")
-
-    st.markdown("---")
-
-    # --- Справочник НП ---
-    st.markdown("### Справочник НП (spravochnik.json)")
-    if "sprav_df" in st.session_state:
-        st.success(f"✅ Загружен: {len(st.session_state['sprav_df'])} строк")
+    if not st.session_state.get("settings_ok", False):
+        # ---------- Форма входа ----------
+        st.markdown("## 🔒 Настройки доступны только владельцу")
+        pwd = st.text_input("Пароль", type="password", key="settings_pwd_input")
+        if st.button("Войти"):
+            expected = get_settings_password()
+            if not expected:
+                st.error('Пароль не задан. Добавьте в секреты: [app] settings_password = "..."')
+            elif pwd == expected:
+                st.session_state["settings_ok"] = True
+                st.rerun()
+            else:
+                st.error("Неверный пароль")
     else:
-        st.warning("❌ Не загружен")
+        # ---------- Настройки ----------
+        st.markdown("## Настройки")
 
-    st.download_button(
-        "⬇ Шаблон справочника НП (Excel)",
-        template_sprav_bytes(),
-        "spravochnik_template.xlsx",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
+        # --- Базовая ставка визита ---
+        st.markdown("### Базовая ставка визита")
+        cur_rate = float(st.session_state["settings"].get("base_visit_rate", 0.0))
+        new_rate = st.number_input(
+            "Базовая ставка визита, руб",
+            min_value=0.0, value=cur_rate, step=1.0, format="%.2f",
+            key="settings_base_rate",
+        )
+        if st.button("💾 Сохранить базовую ставку"):
+            payload = json.dumps({"base_visit_rate": float(new_rate)},
+                                 ensure_ascii=False, indent=2).encode("utf-8")
+            ok, msg = github_put_file(SETTINGS_FILE, payload, "Update settings.json")
+            if ok:
+                st.session_state["settings"] = {"base_visit_rate": float(new_rate)}
+                st.success("Сохранено")
+            else:
+                st.error(f"Ошибка: {msg}")
 
-    up_sp = st.file_uploader("Загрузите справочник НП (Excel)",
-                             type=["xlsx"], key="up_sp")
-    if up_sp is not None:
-        if st.button("💾 Сохранить справочник НП"):
-            df_new = read_excel(up_sp)
+        st.markdown("---")
+
+        # --- Справочник НП ---
+        st.markdown("### Справочник НП (spravochnik.json)")
+        if "sprav_df" in st.session_state:
+            st.success(f"✅ Загружен: {len(st.session_state['sprav_df'])} строк")
+        else:
+            st.warning("❌ Не загружен")
+
+        st.download_button(
+            "⬇ Шаблон справочника НП (Excel)",
+            template_sprav_bytes(),
+            "spravochnik_template.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+
+        up_sp = st.file_uploader("Загрузите справочник НП (Excel)",
+                                 type=["xlsx"], key="up_sp")
+        if up_sp is not None:
+            if st.button("💾 Сохранить справочник НП"):
+                df_new = read_excel(up_sp)
+                payload = json.dumps(
+                    df_new.to_dict(orient="records"), ensure_ascii=False, indent=2
+                ).encode("utf-8")
+                ok, msg = github_put_file(SPRAVOCHNIK_FILE, payload, "Update spravochnik.json")
+                if ok:
+                    st.session_state["sprav_df"] = df_new
+                    st.success(f"Сохранено: {len(df_new)} строк")
+                else:
+                    st.error(f"Ошибка: {msg}")
+
+        st.markdown("---")
+
+        # --- КФ сложности / локальной (по регионам) ---
+        st.markdown("### КФ сложности и локальной по регионам (kf.xlsx)")
+        if "kf_df" in st.session_state:
+            st.success(f"✅ Загружен: {len(st.session_state['kf_df'])} строк")
+        else:
+            st.warning("❌ Не загружен")
+
+        st.download_button(
+            "⬇ Шаблон kf (Excel)",
+            template_kf_bytes(),
+            "kf_template.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+
+        up_kf = st.file_uploader("Загрузите файл КФ (Excel)",
+                                 type=["xlsx"], key="up_kf")
+        if up_kf is not None:
+            if st.button("💾 Сохранить kf.xlsx"):
+                kf_new = read_excel(up_kf)
+                ok, msg = github_put_file(KF_FILE, df_to_xlsx_bytes(kf_new), "Update kf.xlsx")
+                if ok:
+                    st.session_state["kf_df"] = kf_new
+                    st.success(f"Сохранено: {len(kf_new)} строк")
+                else:
+                    st.error(f"Ошибка: {msg}")
+
+        st.markdown("---")
+
+        # --- Суммарные КФ округов ---
+        st.markdown("### Суммарный КФ округов (okrug_kf.json)")
+        okrug_kf = st.session_state["okrug_kf"]
+        new_okrug_kf = {}
+        for ok in OKRUGS:
+            val = st.number_input(
+                ok,
+                min_value=0.0, max_value=10.0, step=0.05,
+                value=float(okrug_kf.get(ok, 0.0)),
+                key=f"settings_okrug_kf_{ok}",
+            )
+            new_okrug_kf[ok] = round(val, 2)
+        if st.button("💾 Сохранить КФ округов"):
+            payload = json.dumps(new_okrug_kf, ensure_ascii=False, indent=2).encode("utf-8")
+            ok, msg = github_put_file(OKRUG_KF_FILE, payload, "Update okrug_kf.json")
+            if ok:
+                st.session_state["okrug_kf"] = new_okrug_kf
+                st.success("Сохранено")
+            else:
+                st.error(f"Ошибка: {msg}")
+
+        st.markdown("---")
+
+        # --- Коэффициенты КФ категории ---
+        st.markdown("### КФ категории (coefficients.json)")
+        kf_cat = st.session_state["coeffs"]["kf_category"]
+        new_kf_cat = {}
+        for cat in range(1, 7):
+            val = st.number_input(
+                f"Категория {cat}",
+                min_value=0.0, max_value=5.0, step=0.05,
+                value=float(kf_cat.get(cat, 0.0)),
+                key=f"settings_kf_cat_{cat}",
+            )
+            new_kf_cat[cat] = round(val, 2)
+        if st.button("💾 Сохранить КФ категории"):
             payload = json.dumps(
-                df_new.to_dict(orient="records"), ensure_ascii=False, indent=2
+                {"kf_category": {str(k): v for k, v in new_kf_cat.items()}},
+                ensure_ascii=False, indent=2
             ).encode("utf-8")
-            ok, msg = github_put_file(SPRAVOCHNIK_FILE, payload, "Update spravochnik.json")
+            ok, msg = github_put_file(COEFFICIENTS_FILE, payload, "Update coefficients.json")
             if ok:
-                st.session_state["sprav_df"] = df_new
-                st.success(f"Сохранено: {len(df_new)} строк")
+                st.session_state["coeffs"] = {"kf_category": new_kf_cat}
+                st.success("Сохранено")
             else:
                 st.error(f"Ошибка: {msg}")
 
-    st.markdown("---")
-
-    # --- КФ сложности / локальной (по регионам) ---
-    st.markdown("### КФ сложности и локальной по регионам (kf.xlsx)")
-    if "kf_df" in st.session_state:
-        st.success(f"✅ Загружен: {len(st.session_state['kf_df'])} строк")
-    else:
-        st.warning("❌ Не загружен")
-
-    st.download_button(
-        "⬇ Шаблон kf (Excel)",
-        template_kf_bytes(),
-        "kf_template.xlsx",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
-
-    up_kf = st.file_uploader("Загрузите файл КФ (Excel)",
-                             type=["xlsx"], key="up_kf")
-    if up_kf is not None:
-        if st.button("💾 Сохранить kf.xlsx"):
-            kf_new = read_excel(up_kf)
-            ok, msg = github_put_file(KF_FILE, df_to_xlsx_bytes(kf_new), "Update kf.xlsx")
-            if ok:
-                st.session_state["kf_df"] = kf_new
-                st.success(f"Сохранено: {len(kf_new)} строк")
+        st.markdown("---")
+        st.markdown("### Статус в GitHub")
+        for fname in [SETTINGS_FILE, COEFFICIENTS_FILE, KF_FILE, OKRUG_KF_FILE, SPRAVOCHNIK_FILE]:
+            content, sha = github_get_file(fname)
+            if content is not None:
+                st.caption(f"✅ {fname} — {len(content)} байт")
             else:
-                st.error(f"Ошибка: {msg}")
+                st.caption(f"❌ {fname} — не найден")
 
-    st.markdown("---")
-
-    # --- Суммарные КФ округов ---
-    st.markdown("### Суммарный КФ округов (okrug_kf.json)")
-    okrug_kf = st.session_state["okrug_kf"]
-    new_okrug_kf = {}
-    for ok in OKRUGS:
-        val = st.number_input(
-            ok,
-            min_value=0.0, max_value=10.0, step=0.05,
-            value=float(okrug_kf.get(ok, 0.0)),
-            key=f"settings_okrug_kf_{ok}",
-        )
-        new_okrug_kf[ok] = round(val, 2)
-    if st.button("💾 Сохранить КФ округов"):
-        payload = json.dumps(new_okrug_kf, ensure_ascii=False, indent=2).encode("utf-8")
-        ok, msg = github_put_file(OKRUG_KF_FILE, payload, "Update okrug_kf.json")
-        if ok:
-            st.session_state["okrug_kf"] = new_okrug_kf
-            st.success("Сохранено")
-        else:
-            st.error(f"Ошибка: {msg}")
-
-    st.markdown("---")
-
-    # --- Коэффициенты КФ категории ---
-    st.markdown("### КФ категории (coefficients.json)")
-    kf_cat = st.session_state["coeffs"]["kf_category"]
-    new_kf_cat = {}
-    for cat in range(1, 7):
-        val = st.number_input(
-            f"Категория {cat}",
-            min_value=0.0, max_value=5.0, step=0.05,
-            value=float(kf_cat.get(cat, 0.0)),
-            key=f"settings_kf_cat_{cat}",
-        )
-        new_kf_cat[cat] = round(val, 2)
-    if st.button("💾 Сохранить КФ категории"):
-        payload = json.dumps(
-            {"kf_category": {str(k): v for k, v in new_kf_cat.items()}},
-            ensure_ascii=False, indent=2
-        ).encode("utf-8")
-        ok, msg = github_put_file(COEFFICIENTS_FILE, payload, "Update coefficients.json")
-        if ok:
-            st.session_state["coeffs"] = {"kf_category": new_kf_cat}
-            st.success("Сохранено")
-        else:
-            st.error(f"Ошибка: {msg}")
-
-    st.markdown("---")
-    st.markdown("### Статус в GitHub")
-    for fname in [SETTINGS_FILE, COEFFICIENTS_FILE, KF_FILE, OKRUG_KF_FILE, SPRAVOCHNIK_FILE]:
-        content, sha = github_get_file(fname)
-        if content is not None:
-            st.caption(f"✅ {fname} — {len(content)} байт")
-        else:
-            st.caption(f"❌ {fname} — не найден")
+        st.markdown("---")
+        if st.button("🚪 Выйти из настроек"):
+            st.session_state["settings_ok"] = False
+            st.rerun()
 
 # ==================== ВКЛАДКА КАЛЬКУЛЯТОР ====================
 with tab_main:
