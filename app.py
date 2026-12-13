@@ -11,6 +11,7 @@ project_price — калькулятор стоимости проекта.
 Базовая ставка визита — одна на всё, хранится в settings.json.
 На экран выводится ТОЛЬКО итоговая стоимость проекта.
 Все загрузчики и шаблоны — только Excel (.xlsx).
+Карточка проекта (PDF) собирается из «драйверов» — см. collect_card_drivers.
 """
 
 import streamlit as st
@@ -593,19 +594,24 @@ def calculate_no_ap(selected_okrugs, points_map, okrug_kf, base_rate):
     return float(total), pd.DataFrame(rows)
 
 
-# ==================== PDF ====================
+# ==================== ШРИФТ ====================
 def register_unicode_font():
-    candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/Library/Fonts/Arial Unicode.ttf",
-        "DejaVuSans.ttf",
-    ]
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.ttfonts import TTFont
+
+    repo_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        # Шрифт, положенный в репозиторий (основной вариант для Streamlit Cloud)
+        os.path.join(repo_dir, "fonts", "DejaVuSans.ttf"),
+        os.path.join(repo_dir, "DejaVuSans.ttf"),
+        # Системные пути (на случай локального запуска)
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+    ]
     for p in candidates:
-        if os.path.exists(p):
+        if p and os.path.exists(p):
             try:
                 pdfmetrics.registerFont(TTFont("DejaVu", p))
                 return "DejaVu"
@@ -614,25 +620,104 @@ def register_unicode_font():
     return "Helvetica"
 
 
-def build_project_pdf(price, scenario):
+# ==================== КАРТОЧКА ПРОЕКТА ====================
+def collect_card_drivers(scenario, ap_file=None, detail=None,
+                         mode=None, selected=None, points_map=None):
+    """Собирает ВСЕ драйверы карточки проекта в одном месте.
+
+    Добавление нового драйвера в карточку = добавить dict в список `drivers` ниже.
+
+    Параметры:
+      scenario   — "Есть АП" / "Нет АП"
+      ap_file    — загруженный файл АП (для «Есть АП»)
+      detail     — DataFrame результата (для «Есть АП»)
+      mode       — "РФ (все округа)" / "Выбрать округа" (для «Нет АП»)
+      selected   — список выбранных округов (для «Нет АП»)
+      points_map — {округ: кол-во точек} (для «Нет АП»)
+    """
+    drivers = []
+
+    # ---------- Драйвер: Адресная программа ----------
+    if scenario == "Есть АП":
+        n_points = len(detail) if detail is not None else 0
+        total_visits = float(detail["visits"].sum()) if n_points else 0.0
+        ap_lines = [
+            f"Файл: {ap_file.name if ap_file is not None else '—'}",
+            f"Точек: {n_points}",
+            f"Визитов: {total_visits}",
+        ]
+    else:
+        ap_lines = [
+            f"{ok} - {int((points_map or {}).get(ok, 0) or 0)} точек"
+            for ok in (selected or [])
+        ]
+    drivers.append({"title": "Адресная программа", "lines": ap_lines})
+
+    # ---------- БУДУЩИЕ ДРАЙВЕРЫ ----------
+    # Добавляйте новые драйверы здесь — они автоматически появятся в PDF.
+    # Примеры:
+    # drivers.append({"title": "Ротационный", "lines": ["да"]})
+    # drivers.append({"title": "Тип проекта", "lines": [project_type]})
+    # if scenario == "Нет АП":
+    #     drivers.append({"title": "Режим", "lines": [mode]})
+
+    return drivers
+
+
+def build_project_pdf(price, drivers):
+    """drivers: список драйверов карточки.
+    Каждый драйвер: {"title": str, "lines": [str, ...]}."""
     from reportlab.lib.pagesizes import A4
     from reportlab.pdfgen import canvas
 
     font = register_unicode_font()
+    if font == "Helvetica":
+        st.warning(
+            "Шрифт с кириллицей не найден — PDF может отображаться с артефактами. "
+            "Проверьте, что файл fonts/DejaVuSans.ttf добавлен в репозиторий."
+        )
+
     buf = io.BytesIO()
     c = canvas.Canvas(buf, pagesize=A4)
     width, height = A4
+    x = 50
+    y = height - 70
 
-    c.setFont(font, 16)
-    c.drawString(50, height - 70, "Карточка проекта")
+    def new_page():
+        nonlocal y
+        c.showPage()
+        y = height - 70
+
+    c.setFont(font, 18)
+    c.drawString(x, y, "Карточка проекта")
+    y -= 28
+
     c.setFont(font, 11)
-    c.drawString(50, height - 100, f"Сценарий: {scenario}")
-    c.drawString(50, height - 120, f"Дата: {datetime.now().strftime('%d.%m.%Y %H:%M')}")
+    c.drawString(x, y, f"Дата: {datetime.now().strftime('%d.%m.%Y %H:%M')}")
+    y -= 30
 
+    for d in drivers:
+        if y < 110:
+            new_page()
+        c.setFont(font, 13)
+        c.drawString(x, y, f"{d['title']}:")
+        y -= 20
+        c.setFont(font, 11)
+        for line in d.get("lines", []):
+            if y < 90:
+                new_page()
+                c.setFont(font, 11)
+            c.drawString(x + 15, y, str(line))
+            y -= 16
+        y -= 10
+
+    if y < 120:
+        new_page()
     c.setFont(font, 14)
-    c.drawString(50, height - 170, "Стоимость проекта:")
+    c.drawString(x, y, "Стоимость проекта:")
+    y -= 30
     c.setFont(font, 22)
-    c.drawString(50, height - 205, f"{price:,.2f} руб".replace(",", " "))
+    c.drawString(x, y, f"{price:,.2f} руб".replace(",", " "))
 
     c.showPage()
     c.save()
@@ -886,13 +971,19 @@ with tab_main:
                         st.session_state["result_total"] = total
                         st.session_state["result_scenario"] = "Есть АП"
                         st.session_state["result_warnings"] = warnings
+                        st.session_state["card_drivers"] = collect_card_drivers(
+                            "Есть АП", ap_file=ap_file, detail=detail
+                        )
                     except ValueError as e:
                         st.error(f"Ошибка: {e}")
 
         if "result_total" in st.session_state and st.session_state.get("result_scenario") == "Есть АП":
             st.markdown("## Стоимость проекта")
             st.markdown(f"# {st.session_state['result_total']:,.2f} руб".replace(",", " "))
-            pdf = build_project_pdf(st.session_state["result_total"], "Есть АП")
+            pdf = build_project_pdf(
+                st.session_state["result_total"],
+                st.session_state.get("card_drivers", []),
+            )
             st.download_button("⬇ Скачать карточку проекта (PDF)", pdf,
                                "project_card.pdf", "application/pdf")
             warns = st.session_state.get("result_warnings", [])
@@ -926,11 +1017,16 @@ with tab_main:
                 total, detail = calculate_no_ap(selected, points_map, okrug_kf, base_rate)
                 st.session_state["result_total"] = total
                 st.session_state["result_scenario"] = "Нет АП"
-                st.session_state["result_warnings"] = []
+                st.session_state["card_drivers"] = collect_card_drivers(
+                    "Нет АП", mode=mode, selected=selected, points_map=points_map
+                )
 
         if "result_total" in st.session_state and st.session_state.get("result_scenario") == "Нет АП":
             st.markdown("## Стоимость проекта")
             st.markdown(f"# {st.session_state['result_total']:,.2f} руб".replace(",", " "))
-            pdf = build_project_pdf(st.session_state["result_total"], "Нет АП")
+            pdf = build_project_pdf(
+                st.session_state["result_total"],
+                st.session_state.get("card_drivers", []),
+            )
             st.download_button("⬇ Скачать карточку проекта (PDF)", pdf,
                                "project_card.pdf", "application/pdf")
