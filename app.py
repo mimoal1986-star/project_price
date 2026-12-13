@@ -10,6 +10,7 @@ project_price — калькулятор стоимости проекта.
 
 Базовая ставка визита — одна на всё, хранится в settings.json.
 На экран выводится ТОЛЬКО итоговая стоимость проекта.
+Все загрузчики и шаблоны — только Excel (.xlsx).
 """
 
 import streamlit as st
@@ -28,7 +29,7 @@ R_EARTH = 6371.0
 
 SETTINGS_FILE = "settings.json"
 COEFFICIENTS_FILE = "coefficients.json"
-KF_FILE = "kf.csv"
+KF_FILE = "kf.xlsx"
 OKRUG_KF_FILE = "okrug_kf.json"
 SPRAVOCHNIK_FILE = "spravochnik.json"
 
@@ -260,19 +261,6 @@ def github_put_file(path, content_bytes, commit_message):
         return False, str(e)
 
 
-def github_read_csv(path):
-    content, _ = github_get_file(path)
-    if content is None:
-        return None
-    try:
-        return pd.read_csv(io.BytesIO(content), encoding="utf-8-sig")
-    except Exception:
-        try:
-            return pd.read_csv(io.BytesIO(content), encoding="cp1251")
-        except Exception:
-            return None
-
-
 def github_read_json(path, default):
     content, _ = github_get_file(path)
     if content is None:
@@ -281,6 +269,16 @@ def github_read_json(path, default):
         return json.loads(content.decode("utf-8"))
     except Exception:
         return default
+
+
+def github_read_excel(path):
+    content, _ = github_get_file(path)
+    if content is None:
+        return None
+    try:
+        return pd.read_excel(io.BytesIO(content), sheet_name=0)
+    except Exception:
+        return None
 
 
 # ==================== ЗАГРУЗКА СПРАВОЧНИКОВ ====================
@@ -389,7 +387,7 @@ def region_short_of(value):
     return s.upper()
 
 
-# ==================== ГЕОМЕТРИЯ (взято из settlements-category) ====================
+# ==================== ГЕОМЕТРИЯ ====================
 def haversine_matrix(lat1, lon1, lat2, lon2):
     lat1 = np.radians(np.asarray(lat1, dtype=float))[:, None]
     lon1 = np.radians(np.asarray(lon1, dtype=float))[:, None]
@@ -439,25 +437,38 @@ def compute_kf_doezd(lats, lons, cats):
 def build_sprav_index(sprav_df):
     idx = {}
     idx_city = {}
+
+    col_city = find_col(sprav_df, "Город")
+    col_reg = find_col(sprav_df, "Область")
+    col_short = find_col(sprav_df, "СВЗ регион")
+    col_lat = find_col(sprav_df, "Широта")
+    col_lon = find_col(sprav_df, "Долгота")
+    col_cat = find_col(sprav_df, "Категория")
+
+    if col_city is None:
+        return idx, idx_city
+
     for _, r in sprav_df.iterrows():
-        city = squeeze(r.get("Город"))
+        city = squeeze(r[col_city])
         if not city:
             continue
-        reg = squeeze(r.get("Область"))
-        short = region_short_of(r.get("СВЗ регион"))
+        reg = squeeze(r[col_reg]) if col_reg else ""
+        short = region_short_of(r[col_short]) if col_short else ""
         if not short:
             short = region_short_of(reg)
+
         rec = {
             "Город": city,
             "Область": reg,
-            "Широта": to_float(r.get("Широта")),
-            "Долгота": to_float(r.get("Долгота")),
-            "Категория": to_float(r.get("Категория")),
+            "Широта": to_float(r[col_lat]) if col_lat else np.nan,
+            "Долгота": to_float(r[col_lon]) if col_lon else np.nan,
+            "Категория": to_float(r[col_cat]) if col_cat else np.nan,
             "short": short,
         }
         idx[(city.lower(), reg.lower())] = rec
         idx.setdefault((city.lower(), short.lower()), rec)
         idx_city.setdefault(city.lower(), rec)
+
     return idx, idx_city
 
 
@@ -628,43 +639,50 @@ def build_project_pdf(price, scenario):
     return buf.getvalue()
 
 
-# ==================== ФАЙЛЫ (утилиты) ====================
-def read_any(f):
+# ==================== ФАЙЛЫ (утилиты, Excel) ====================
+def read_excel(f):
     raw = f.read()
-    name = f.name.lower()
-    if name.endswith(".csv"):
-        try:
-            df = pd.read_csv(io.BytesIO(raw), encoding="utf-8-sig")
-        except Exception:
-            try:
-                df = pd.read_csv(io.BytesIO(raw), encoding="cp1251")
-            except Exception:
-                df = pd.read_excel(io.BytesIO(raw), sheet_name=0)
-    else:
-        try:
-            df = pd.read_excel(io.BytesIO(raw), sheet_name=0)
-        except Exception:
-            try:
-                df = pd.read_csv(io.BytesIO(raw), encoding="utf-8-sig")
-            except Exception:
-                df = pd.read_csv(io.BytesIO(raw), encoding="cp1251")
+    df = pd.read_excel(io.BytesIO(raw), sheet_name=0)
     return df.loc[:, ~df.columns.duplicated()]
 
 
-def df_to_csv_bytes(df):
+def df_to_xlsx_bytes(df):
     buf = io.BytesIO()
-    df.to_csv(buf, index=False, encoding="utf-8-sig")
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df.to_excel(writer, sheet_name="Sheet1", index=False)
     return buf.getvalue()
 
 
 def template_ap_bytes():
     df = pd.DataFrame([{"Город": "Москва", "Область": "Московская область", "Кол-во визитов": 1}])
-    return df_to_csv_bytes(df)
+    return df_to_xlsx_bytes(df)
 
 
 def template_sprav_bytes():
     df = pd.DataFrame([{c: "" for c in SPRAVOCHNIK_COLUMNS}])
-    return df_to_csv_bytes(df)
+    return df_to_xlsx_bytes(df)
+
+
+def template_kf_bytes():
+    """Шаблон kf.xlsx: список уникальных «Регион short» + пустые колонки КФ."""
+    col_reg = "Сценарий (идентификатор)*"
+    col_sl = "КФ сложности по типу регионов"
+    col_lk = "КФ локальной сложности"
+
+    shorts = []
+    seen = set()
+    for _okrug, _name, _short in REGION_TABLE:
+        s = (_short or "").upper()
+        if s and s not in seen:
+            seen.add(s)
+            shorts.append(s)
+
+    df = pd.DataFrame({
+        col_reg: shorts,
+        col_sl: [None] * len(shorts),
+        col_lk: [None] * len(shorts),
+    })
+    return df_to_xlsx_bytes(df)
 
 
 # ==================== UI ====================
@@ -683,7 +701,7 @@ if "sprav_df" not in st.session_state:
     if _sp is not None:
         st.session_state["sprav_df"] = _sp
 if "kf_df" not in st.session_state:
-    _kf = github_read_csv(KF_FILE)
+    _kf = github_read_excel(KF_FILE)
     if _kf is not None:
         st.session_state["kf_df"] = _kf
 
@@ -719,44 +737,51 @@ with tab_settings:
         st.success(f"✅ Загружен: {len(st.session_state['sprav_df'])} строк")
     else:
         st.warning("❌ Не загружен")
-    up_sp = st.file_uploader("Загрузите справочник НП (JSON/CSV/Excel)",
-                             type=["json", "csv", "xlsx", "xls"], key="up_sp")
+
+    st.download_button(
+        "⬇ Шаблон справочника НП (Excel)",
+        template_sprav_bytes(),
+        "spravochnik_template.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+    up_sp = st.file_uploader("Загрузите справочник НП (Excel)",
+                             type=["xlsx"], key="up_sp")
     if up_sp is not None:
         if st.button("💾 Сохранить справочник НП"):
-            if up_sp.name.lower().endswith(".json"):
-                try:
-                    data = json.loads(up_sp.read().decode("utf-8"))
-                    df_new = pd.DataFrame(data)
-                except Exception as e:
-                    st.error(f"Ошибка чтения JSON: {e}")
-                    df_new = None
+            df_new = read_excel(up_sp)
+            payload = json.dumps(
+                df_new.to_dict(orient="records"), ensure_ascii=False, indent=2
+            ).encode("utf-8")
+            ok, msg = github_put_file(SPRAVOCHNIK_FILE, payload, "Update spravochnik.json")
+            if ok:
+                st.session_state["sprav_df"] = df_new
+                st.success(f"Сохранено: {len(df_new)} строк")
             else:
-                df_new = read_any(up_sp)
-            if df_new is not None:
-                payload = json.dumps(
-                    df_new.to_dict(orient="records"), ensure_ascii=False, indent=2
-                ).encode("utf-8")
-                ok, msg = github_put_file(SPRAVOCHNIK_FILE, payload, "Update spravochnik.json")
-                if ok:
-                    st.session_state["sprav_df"] = df_new
-                    st.success(f"Сохранено: {len(df_new)} строк")
-                else:
-                    st.error(f"Ошибка: {msg}")
+                st.error(f"Ошибка: {msg}")
 
     st.markdown("---")
 
     # --- КФ сложности / локальной (по регионам) ---
-    st.markdown("### КФ сложности и локальной по регионам (kf.csv)")
+    st.markdown("### КФ сложности и локальной по регионам (kf.xlsx)")
     if "kf_df" in st.session_state:
         st.success(f"✅ Загружен: {len(st.session_state['kf_df'])} строк")
     else:
         st.warning("❌ Не загружен")
-    up_kf = st.file_uploader("Загрузите kf.csv (CSV/Excel)",
-                             type=["csv", "xlsx", "xls"], key="up_kf")
+
+    st.download_button(
+        "⬇ Шаблон kf (Excel)",
+        template_kf_bytes(),
+        "kf_template.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+    up_kf = st.file_uploader("Загрузите файл КФ (Excel)",
+                             type=["xlsx"], key="up_kf")
     if up_kf is not None:
-        if st.button("💾 Сохранить kf.csv"):
-            kf_new = read_any(up_kf)
-            ok, msg = github_put_file(KF_FILE, df_to_csv_bytes(kf_new), "Update kf.csv")
+        if st.button("💾 Сохранить kf.xlsx"):
+            kf_new = read_excel(up_kf)
+            ok, msg = github_put_file(KF_FILE, df_to_xlsx_bytes(kf_new), "Update kf.xlsx")
             if ok:
                 st.session_state["kf_df"] = kf_new
                 st.success(f"Сохранено: {len(kf_new)} строк")
@@ -767,21 +792,24 @@ with tab_settings:
 
     # --- Суммарные КФ округов ---
     st.markdown("### Суммарный КФ округов (okrug_kf.json)")
-    up_ok = st.file_uploader("Загрузите okrug_kf.json",
-                             type=["json"], key="up_ok")
-    if up_ok is not None:
-        if st.button("💾 Сохранить okrug_kf.json"):
-            try:
-                data = json.loads(up_ok.read().decode("utf-8"))
-                payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
-                ok, msg = github_put_file(OKRUG_KF_FILE, payload, "Update okrug_kf.json")
-                if ok:
-                    st.session_state["okrug_kf"] = load_okrug_kf()
-                    st.success("Сохранено")
-                else:
-                    st.error(f"Ошибка: {msg}")
-            except Exception as e:
-                st.error(f"Ошибка чтения JSON: {e}")
+    okrug_kf = st.session_state["okrug_kf"]
+    new_okrug_kf = {}
+    for ok in OKRUGS:
+        val = st.number_input(
+            ok,
+            min_value=0.0, max_value=10.0, step=0.05,
+            value=float(okrug_kf.get(ok, 0.0)),
+            key=f"settings_okrug_kf_{ok}",
+        )
+        new_okrug_kf[ok] = round(val, 2)
+    if st.button("💾 Сохранить КФ округов"):
+        payload = json.dumps(new_okrug_kf, ensure_ascii=False, indent=2).encode("utf-8")
+        ok, msg = github_put_file(OKRUG_KF_FILE, payload, "Update okrug_kf.json")
+        if ok:
+            st.session_state["okrug_kf"] = new_okrug_kf
+            st.success("Сохранено")
+        else:
+            st.error(f"Ошибка: {msg}")
 
     st.markdown("---")
 
@@ -810,16 +838,6 @@ with tab_settings:
             st.error(f"Ошибка: {msg}")
 
     st.markdown("---")
-    st.markdown("### Шаблоны")
-    c1, c2 = st.columns(2)
-    with c1:
-        st.download_button("⬇ Шаблон АП (CSV)", template_ap_bytes(),
-                           "ap_template.csv", "text/csv")
-    with c2:
-        st.download_button("⬇ Шаблон справочника НП (CSV)", template_sprav_bytes(),
-                           "spravochnik_template.csv", "text/csv")
-
-    st.markdown("---")
     st.markdown("### Статус в GitHub")
     for fname in [SETTINGS_FILE, COEFFICIENTS_FILE, KF_FILE, OKRUG_KF_FILE, SPRAVOCHNIK_FILE]:
         content, sha = github_get_file(fname)
@@ -840,7 +858,15 @@ with tab_main:
     if scenario == "Есть АП":
         st.markdown("### Загрузите АП")
         st.caption("Колонки: Город, Область, Кол-во визитов")
-        ap_file = st.file_uploader("АП (Excel/CSV)", type=["xlsx", "xls", "csv"], key="ap_file")
+
+        st.download_button(
+            "⬇ Шаблон АП (Excel)",
+            template_ap_bytes(),
+            "ap_template.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+
+        ap_file = st.file_uploader("АП (Excel)", type=["xlsx"], key="ap_file")
 
         sprav_df = st.session_state.get("sprav_df")
         if sprav_df is None:
@@ -849,7 +875,7 @@ with tab_main:
         if ap_file is not None and sprav_df is not None and base_rate > 0:
             if st.button("1️⃣ Рассчитать стоимость проекта"):
                 with st.spinner("Считаем..."):
-                    ap_df = read_any(ap_file)
+                    ap_df = read_excel(ap_file)
                     try:
                         total, detail, warnings = calculate_ap(
                             ap_df, sprav_df,
