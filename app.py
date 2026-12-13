@@ -2,16 +2,17 @@
 """
 project_price — калькулятор стоимости проекта.
 
-Два сценария:
-  • «Есть АП»  — расчёт по точкам АП. Используются прежние КФ:
-                 КФ итог = КФ категории + КФ доезда + КФ сложности + КФ локальной.
-  • «Нет АП»   — пользователь выбирает РФ (все округа) или конкретные округа,
-                 вводит кол-во точек. Используется суммарный КФ округа.
+Сценарии:
+  • «Есть АП» — расчёт по точкам АП. КФ итог = КФ категории + КФ доезда
+                 + КФ сложности + КФ локальной.
+  • «Нет АП»  — выбор РФ (одно поле точек) или конкретных округов;
+                 расчёт: базовая ставка × КФ округа × кол-во точек.
 
 Базовая ставка визита — одна на всё, хранится в settings.json.
-На экран выводится ТОЛЬКО итоговая стоимость проекта.
-Все загрузчики и шаблоны — только Excel (.xlsx).
-Карточка проекта (PDF) собирается из «драйверов» — см. collect_card_drivers.
+На экран выводится ТОЛЬКО стоимость проекта.
+Загрузчики и шаблоны — только Excel (.xlsx).
+Карточка проекта (PDF) собирается из «драйверов» (см. collect_card_drivers).
+Вкладка «Настройки» защищена паролем.
 """
 
 import streamlit as st
@@ -37,7 +38,12 @@ SPRAVOCHNIK_FILE = "spravochnik.json"
 DEFAULT_SETTINGS = {"base_visit_rate": 0.0}
 DEFAULT_COEFFS = {"kf_category": {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.0}}
 
+RF = "РФ"
+
+# Индивидуальные округа (для выбора в калькуляторе)
 OKRUGS = [
+    "МОСКВА",
+    "СПБ",
     "ЦЕНТРАЛЬНЫЙ ФО",
     "СЕВЕРО-ЗАПАДНЫЙ ФО",
     "ПРИВОЛЖСКИЙ ФО",
@@ -47,8 +53,26 @@ OKRUGS = [
     "СИБИРСКИЙ ФО",
     "ДАЛЬНЕВОСТОЧНЫЙ ФО",
     "СНГ",
-    "КЦ",
 ]
+
+# Список округов для настроек КФ: РФ + индивидуальные округа
+OKRUG_KF_KEYS = [RF] + OKRUGS
+
+# Короткие названия округов для интерфейса
+OKRUG_DISPLAY = {
+    RF: "РФ",
+    "МОСКВА": "Москва",
+    "СПБ": "СПб",
+    "ЦЕНТРАЛЬНЫЙ ФО": "Центр",
+    "СЕВЕРО-ЗАПАДНЫЙ ФО": "Северо-Запад",
+    "ПРИВОЛЖСКИЙ ФО": "Приволжье",
+    "ЮЖНЫЙ ФО": "Юг",
+    "СЕВЕРО-КАВКАЗСКИЙ ФО": "Кавказ",
+    "УРАЛЬСКИЙ ФО": "Урал",
+    "СИБИРСКИЙ ФО": "Сибирь",
+    "ДАЛЬНЕВОСТОЧНЫЙ ФО": "Дальний Восток",
+    "СНГ": "СНГ",
+}
 
 AP_COLUMNS = ["Город", "Область", "Кол-во визитов"]
 
@@ -69,8 +93,12 @@ GRAD_TO_CAT = {
 
 # (Округ, Регион (полное имя), Регион short)
 REGION_TABLE = [
-    ("ЦЕНТРАЛЬНЫЙ ФО", "Москва", "MC"),
-    ("ЦЕНТРАЛЬНЫЙ ФО", "Московская область", "MS"),
+    # Отдельные округа
+    ("МОСКВА", "Москва", "MC"),
+    ("МОСКВА", "Московская область", "MS"),
+    ("СПБ", "Санкт-Петербург (гор. фед. значения)", "LN"),
+    ("СПБ", "Ленинградская область", "LN"),
+    # Центральный ФО (без Москвы и МО)
     ("ЦЕНТРАЛЬНЫЙ ФО", "Тверская область", "TV"),
     ("ЦЕНТРАЛЬНЫЙ ФО", "Смоленская область", "SM"),
     ("ЦЕНТРАЛЬНЫЙ ФО", "Калужская область", "KG"),
@@ -87,8 +115,7 @@ REGION_TABLE = [
     ("ЦЕНТРАЛЬНЫЙ ФО", "Липецкая область", "LP"),
     ("ЦЕНТРАЛЬНЫЙ ФО", "Воронежская область", "VR"),
     ("ЦЕНТРАЛЬНЫЙ ФО", "Тамбовская область", "TB"),
-    ("СЕВЕРО-ЗАПАДНЫЙ ФО", "Санкт-Петербург (гор. фед. значения)", "LN"),
-    ("СЕВЕРО-ЗАПАДНЫЙ ФО", "Ленинградская область", "LN"),
+    # Северо-Западный ФО (без СПб и Ленобласти)
     ("СЕВЕРО-ЗАПАДНЫЙ ФО", "Новгородская область", "NG"),
     ("СЕВЕРО-ЗАПАДНЫЙ ФО", "Псковская область", "PS"),
     ("СЕВЕРО-ЗАПАДНЫЙ ФО", "Вологодская область", "VL"),
@@ -98,6 +125,7 @@ REGION_TABLE = [
     ("СЕВЕРО-ЗАПАДНЫЙ ФО", "Ненецкий автономный округ (Архангелская обл.)", "NN"),
     ("СЕВЕРО-ЗАПАДНЫЙ ФО", "Республика Коми", "KO"),
     ("СЕВЕРО-ЗАПАДНЫЙ ФО", "Калининградская область", "KN"),
+    # Приволжский ФО
     ("ПРИВОЛЖСКИЙ ФО", "Нижегородская область", "NZ"),
     ("ПРИВОЛЖСКИЙ ФО", "Кировская область", "KV"),
     ("ПРИВОЛЖСКИЙ ФО", "Республика Марий Эл", "ME"),
@@ -112,6 +140,7 @@ REGION_TABLE = [
     ("ПРИВОЛЖСКИЙ ФО", "Удмуртская Республика", "UD"),
     ("ПРИВОЛЖСКИЙ ФО", "Республика Башкортостан", "BK"),
     ("ПРИВОЛЖСКИЙ ФО", "Оренбургская область", "OB"),
+    # Южный ФО
     ("ЮЖНЫЙ ФО", "Волгоградская область", "VG"),
     ("ЮЖНЫЙ ФО", "Астраханская область", "AS"),
     ("ЮЖНЫЙ ФО", "Республика Калмыкия", "KL"),
@@ -120,6 +149,7 @@ REGION_TABLE = [
     ("ЮЖНЫЙ ФО", "Республика Адыгея", "AD"),
     ("ЮЖНЫЙ ФО", "Республика Крым", "RK"),
     ("ЮЖНЫЙ ФО", "Севастополь (гор. фед. значения)", "RK"),
+    # Северо-Кавказский ФО
     ("СЕВЕРО-КАВКАЗСКИЙ ФО", "Ставропольский край", "ST"),
     ("СЕВЕРО-КАВКАЗСКИЙ ФО", "Карачаево-Черкесская Республика", "KC"),
     ("СЕВЕРО-КАВКАЗСКИЙ ФО", "Кабардино-Балкарская Республика", "KB"),
@@ -127,12 +157,14 @@ REGION_TABLE = [
     ("СЕВЕРО-КАВКАЗСКИЙ ФО", "Республика Ингушетия", "IN"),
     ("СЕВЕРО-КАВКАЗСКИЙ ФО", "Республика Чечня", "CN"),
     ("СЕВЕРО-КАВКАЗСКИЙ ФО", "Республика Дагестан", "DA"),
+    # Уральский ФО
     ("УРАЛЬСКИЙ ФО", "Свердловская область", "SV"),
     ("УРАЛЬСКИЙ ФО", "Челябинская область", "CL"),
     ("УРАЛЬСКИЙ ФО", "Курганская область", "KU"),
     ("УРАЛЬСКИЙ ФО", "Тюменская область", "TY"),
     ("УРАЛЬСКИЙ ФО", "Ханты-Мансийский автономный округ - Югра (Тюменская обл.)", "KM"),
     ("УРАЛЬСКИЙ ФО", "Ямало-Ненецкий автономный округ (Тюменская обл.)", "YN"),
+    # Сибирский ФО
     ("СИБИРСКИЙ ФО", "Омская область", "OM"),
     ("СИБИРСКИЙ ФО", "Томская область", "TO"),
     ("СИБИРСКИЙ ФО", "Новосибирская область", "NS"),
@@ -143,6 +175,7 @@ REGION_TABLE = [
     ("СИБИРСКИЙ ФО", "Республика Хакасия", "KK"),
     ("СИБИРСКИЙ ФО", "Республика Тыва", "TU"),
     ("СИБИРСКИЙ ФО", "Иркутская область", "IR"),
+    # Дальневосточный ФО
     ("ДАЛЬНЕВОСТОЧНЫЙ ФО", "Республика Бурятия", "BU"),
     ("ДАЛЬНЕВОСТОЧНЫЙ ФО", "Забайкальский край", "ZK"),
     ("ДАЛЬНЕВОСТОЧНЫЙ ФО", "Республика Саха (Якутия)", "SK"),
@@ -154,12 +187,13 @@ REGION_TABLE = [
     ("ДАЛЬНЕВОСТОЧНЫЙ ФО", "Хабаровский край", "KH"),
     ("ДАЛЬНЕВОСТОЧНЫЙ ФО", "Приморский край", "PR"),
     ("ДАЛЬНЕВОСТОЧНЫЙ ФО", "Сахалинская область", "SL"),
+    # Прочие (СНГ и пр.)
+    ("СНГ", "СНГ", ""),
     ("СНГ", "", "AA"),
     ("СНГ", "", "BA"),
     ("СНГ", "", "ER"),
     ("СИБИРСКИЙ ФО", "", "GA"),
     ("СНГ", "", "HM"),
-    ("КЦ", "", "KR"),
     ("СЕВЕРО-ЗАПАДНЫЙ ФО", "", "VO"),
     ("СНГ", "", "АА"),
 ]
@@ -169,11 +203,18 @@ NAME_TO_SHORT = {}
 NAME_TO_OKRUG = {}
 SHORT_TO_OKRUG = {}
 for _okrug, _name, _short in REGION_TABLE:
-    if _name:
+    if _name and _short:
         NAME_TO_SHORT[_name.strip().lower()] = _short.upper()
+    if _name:
         NAME_TO_OKRUG[_name.strip().lower()] = _okrug
     if _short:
         SHORT_TO_OKRUG.setdefault(_short.upper(), _okrug)
+
+# Перечень регионов по округам (для раскрывающихся списков)
+OKRUG_REGIONS = {}
+for _okrug, _name, _short in REGION_TABLE:
+    if _name:
+        OKRUG_REGIONS.setdefault(_okrug, []).append(_name)
 
 
 # ==================== GITHUB API ====================
@@ -280,14 +321,16 @@ def github_read_excel(path):
         return pd.read_excel(io.BytesIO(content), sheet_name=0)
     except Exception:
         return None
-      
-# ==================== ВВОД ПАРОЛЯ ====================
+
+
+# ==================== ПАРОЛЬ НАСТРОЕК ====================
 def get_settings_password():
     try:
         return str(st.secrets["app"]["settings_password"])
     except Exception:
         return None
-      
+
+
 # ==================== ЗАГРУЗКА СПРАВОЧНИКОВ ====================
 def load_settings():
     data = github_read_json(SETTINGS_FILE, dict(DEFAULT_SETTINGS))
@@ -525,8 +568,12 @@ def calculate_ap(ap_df, sprav_df, coeffs, kf_df, base_rate):
                 cat = 4.0
                 warnings.append(f"«{city}» ({reg}) без категории — присвоена категория 4")
 
+        okrug = (NAME_TO_OKRUG.get(reg.lower())
+                 or SHORT_TO_OKRUG.get(str(short).upper())
+                 or "")
+
         rows.append({
-            "Город": city, "Область": reg, "short": short,
+            "Город": city, "Область": reg, "short": short, "okrug": okrug,
             "lat": lat, "lon": lon, "cat": cat, "visits": vis,
         })
 
@@ -607,10 +654,8 @@ def register_unicode_font():
 
     repo_dir = os.path.dirname(os.path.abspath(__file__))
     candidates = [
-        # Шрифт, положенный в репозиторий (основной вариант для Streamlit Cloud)
         os.path.join(repo_dir, "fonts", "DejaVuSans.ttf"),
         os.path.join(repo_dir, "DejaVuSans.ttf"),
-        # Системные пути (на случай локального запуска)
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/dejavu/DejaVuSans.ttf",
         "/Library/Fonts/Arial Unicode.ttf",
@@ -630,49 +675,44 @@ def register_unicode_font():
 def collect_card_drivers(scenario, ap_file=None, detail=None,
                          mode=None, selected=None, points_map=None):
     """Собирает ВСЕ драйверы карточки проекта в одном месте.
-
-    Добавление нового драйвера в карточку = добавить dict в список `drivers` ниже.
-
-    Параметры:
-      scenario   — "Есть АП" / "Нет АП"
-      ap_file    — загруженный файл АП (для «Есть АП»)
-      detail     — DataFrame результата (для «Есть АП»)
-      mode       — "РФ (все округа)" / "Выбрать округа" (для «Нет АП»)
-      selected   — список выбранных округов (для «Нет АП»)
-      points_map — {округ: кол-во точек} (для «Нет АП»)
-    """
+    Драйвер: {"title": str, "lines": [str, ...]}.
+    Добавление нового драйвера = добавить dict в `drivers` ниже."""
     drivers = []
 
-    # ---------- Драйвер: Адресная программа ----------
     if scenario == "Есть АП":
-        n_points = len(detail) if detail is not None else 0
-        total_visits = float(detail["visits"].sum()) if n_points else 0.0
-        ap_lines = [
-            f"Файл: {ap_file.name if ap_file is not None else '—'}",
-            f"Точек: {n_points}",
-            f"Визитов: {total_visits}",
-        ]
+        total_points = int(detail["visits"].sum()) if detail is not None and len(detail) else 0
+        lines = []
+        if detail is not None and len(detail):
+            grp = detail.groupby("okrug")["visits"].sum()
+            lines = [
+                f"{OKRUG_DISPLAY.get(k, k)} - {int(v)} точек"
+                for k, v in grp.items()
+            ]
+        drivers.append({
+            "title": f"Адресная программа — всего точек: {total_points}",
+            "lines": lines,
+        })
     else:
-        ap_lines = [
-            f"{ok} - {int((points_map or {}).get(ok, 0) or 0)} точек"
+        total_points = sum(
+            int((points_map or {}).get(ok, 0) or 0) for ok in (selected or [])
+        )
+        lines = [
+            f"{OKRUG_DISPLAY.get(ok, ok)} - {int((points_map or {}).get(ok, 0) or 0)} точек"
             for ok in (selected or [])
         ]
-    drivers.append({"title": "Адресная программа", "lines": ap_lines})
+        drivers.append({
+            "title": f"Адресная программа — всего точек: {total_points}",
+            "lines": lines,
+        })
 
     # ---------- БУДУЩИЕ ДРАЙВЕРЫ ----------
-    # Добавляйте новые драйверы здесь — они автоматически появятся в PDF.
-    # Примеры:
-    # drivers.append({"title": "Ротационный", "lines": ["да"]})
-    # drivers.append({"title": "Тип проекта", "lines": [project_type]})
-    # if scenario == "Нет АП":
-    #     drivers.append({"title": "Режим", "lines": [mode]})
+    # drivers.append({"title": "Ротационный — да", "lines": []})
 
     return drivers
 
 
 def build_project_pdf(price, drivers):
-    """drivers: список драйверов карточки.
-    Каждый драйвер: {"title": str, "lines": [str, ...]}."""
+    """Дизайн: 3 кегля — 24 (заголовок), 16 (заголовки блоков), 12 (детали)."""
     from reportlab.lib.pagesizes import A4
     from reportlab.pdfgen import canvas
 
@@ -682,6 +722,10 @@ def build_project_pdf(price, drivers):
             "Шрифт с кириллицей не найден — PDF может отображаться с артефактами. "
             "Проверьте, что файл fonts/DejaVuSans.ttf добавлен в репозиторий."
         )
+
+    SIZE_TITLE = 24
+    SIZE_HEAD = 16
+    SIZE_BODY = 12
 
     buf = io.BytesIO()
     c = canvas.Canvas(buf, pagesize=A4)
@@ -694,43 +738,44 @@ def build_project_pdf(price, drivers):
         c.showPage()
         y = height - 70
 
-    c.setFont(font, 18)
+    # Заголовок — 24
+    c.setFont(font, SIZE_TITLE)
     c.drawString(x, y, "Карточка проекта")
-    y -= 28
+    y -= 40
 
-    c.setFont(font, 11)
-    c.drawString(x, y, f"Дата: {datetime.now().strftime('%d.%m.%Y %H:%M')}")
-    y -= 30
-
+    # Драйверы
     for d in drivers:
         if y < 110:
             new_page()
-        c.setFont(font, 13)
-        c.drawString(x, y, f"{d['title']}:")
-        y -= 20
-        c.setFont(font, 11)
+        c.setFont(font, SIZE_HEAD)
+        c.drawString(x, y, str(d["title"]))
+        y -= 24
+        c.setFont(font, SIZE_BODY)
         for line in d.get("lines", []):
-            if y < 90:
+            if y < 80:
                 new_page()
-                c.setFont(font, 11)
+                c.setFont(font, SIZE_BODY)
             c.drawString(x + 15, y, str(line))
             y -= 16
-        y -= 10
+        y -= 14
 
-    if y < 120:
+    # Стоимость — 16
+    if y < 90:
         new_page()
-    c.setFont(font, 14)
-    c.drawString(x, y, "Стоимость проекта:")
-    y -= 30
-    c.setFont(font, 22)
-    c.drawString(x, y, f"{price:,.2f} руб".replace(",", " "))
+    c.setFont(font, SIZE_HEAD)
+    c.drawString(x, y, f"Стоимость проекта — {price:,.2f} руб".replace(",", " "))
+
+    # Дата — 12, правый нижний угол
+    c.setFont(font, SIZE_BODY)
+    c.drawRightString(width - 50, 40,
+                      f"Дата: {datetime.now().strftime('%d.%m.%Y %H:%M')}")
 
     c.showPage()
     c.save()
     return buf.getvalue()
 
 
-# ==================== ФАЙЛЫ (утилиты, Excel) ====================
+# ==================== ФАЙЛЫ (Excel) ====================
 def read_excel(f):
     raw = f.read()
     df = pd.read_excel(io.BytesIO(raw), sheet_name=0)
@@ -755,7 +800,6 @@ def template_sprav_bytes():
 
 
 def template_kf_bytes():
-    """Шаблон kf.xlsx: список уникальных «Регион short» + пустые колонки КФ."""
     col_reg = "Сценарий (идентификатор)*"
     col_sl = "КФ сложности по типу регионов"
     col_lk = "КФ локальной сложности"
@@ -801,7 +845,6 @@ tab_main, tab_settings = st.tabs(["🧮 Калькулятор", "⚙ Настр
 # ==================== ВКЛАДКА НАСТРОЙКИ ====================
 with tab_settings:
     if not st.session_state.get("settings_ok", False):
-        # ---------- Форма входа ----------
         st.markdown("## 🔒 Настройки доступны только владельцу")
         pwd = st.text_input("Пароль", type="password", key="settings_pwd_input")
         if st.button("Войти"):
@@ -814,7 +857,6 @@ with tab_settings:
             else:
                 st.error("Неверный пароль")
     else:
-        # ---------- Настройки ----------
         st.markdown("## Настройки")
 
         # --- Базовая ставка визита ---
@@ -868,7 +910,7 @@ with tab_settings:
 
         st.markdown("---")
 
-        # --- КФ сложности / локальной (по регионам) ---
+        # --- КФ сложности / локальной ---
         st.markdown("### КФ сложности и локальной по регионам (kf.xlsx)")
         if "kf_df" in st.session_state:
             st.success(f"✅ Загружен: {len(st.session_state['kf_df'])} строк")
@@ -900,9 +942,9 @@ with tab_settings:
         st.markdown("### Суммарный КФ округов (okrug_kf.json)")
         okrug_kf = st.session_state["okrug_kf"]
         new_okrug_kf = {}
-        for ok in OKRUGS:
+        for ok in OKRUG_KF_KEYS:
             val = st.number_input(
-                ok,
+                OKRUG_DISPLAY.get(ok, ok),
                 min_value=0.0, max_value=10.0, step=0.05,
                 value=float(okrug_kf.get(ok, 0.0)),
                 key=f"settings_okrug_kf_{ok}",
@@ -1023,20 +1065,33 @@ with tab_main:
         st.markdown("### Выбор округов")
         mode = st.radio("Что считаем", ["РФ (все округа)", "Выбрать округа"], horizontal=True)
 
-        if mode == "РФ (все округа)":
-            selected = list(OKRUGS)
-        else:
-            selected = st.multiselect("Округа", OKRUGS, default=[])
-
         okrug_kf = st.session_state.get("okrug_kf", {})
         points_map = {}
-        if selected:
-            st.markdown("### Кол-во точек по округам")
-            for ok in selected:
-                points_map[ok] = st.number_input(
-                    f"{ok} — кол-во точек",
-                    min_value=0, value=0, step=1, key=f"pts_{ok}",
-                )
+
+        if mode == "РФ (все округа)":
+            selected = [RF]
+            st.markdown("### Кол-во точек")
+            points_map[RF] = st.number_input(
+                "Общее кол-во точек по РФ",
+                min_value=0, value=0, step=1, key="pts_RF",
+            )
+        else:
+            selected = []
+            st.markdown("### Выберите округа")
+            for ok in OKRUGS:
+                regions = OKRUG_REGIONS.get(ok, [])
+                with st.expander(OKRUG_DISPLAY.get(ok, ok)):
+                    if regions:
+                        st.caption("Регионы: " + ", ".join(regions))
+                    else:
+                        st.caption("Регионы не заданы")
+                    include = st.checkbox("Включить в расчёт", key=f"inc_{ok}")
+                    if include:
+                        selected.append(ok)
+                        points_map[ok] = st.number_input(
+                            "Кол-во точек",
+                            min_value=0, value=0, step=1, key=f"pts_{ok}",
+                        )
 
         if selected and base_rate > 0:
             if st.button("2️⃣ Рассчитать стоимость проекта"):
