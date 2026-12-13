@@ -580,7 +580,10 @@ with tab_settings:
     # --- Базовые ставки визитов ---
     st.markdown("### Базовые ставки визитов по регионам")
     rates = st.session_state["region_rates"]
-    st.success(f"✅ Загружено: {len(rates)}") if rates else st.warning("❌ Не загружено")
+    if rates:
+      st.success(f"✅ Загружено: {len(rates)}")
+    else:
+      st.warning("❌ Не загружено")
     rates_file = st.file_uploader(
         "Загрузите справочник ставок (Excel/CSV: «Регион» / «Регион short», «Базовая ставка»)",
         type=["xlsx", "xls", "csv"], key="rates_file")
