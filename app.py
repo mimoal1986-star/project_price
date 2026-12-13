@@ -1,3 +1,17 @@
+# -*- coding: utf-8 -*-
+"""
+project_price — калькулятор стоимости проекта.
+
+Два сценария:
+  • «Есть АП»  — расчёт по точкам АП. Используются прежние КФ:
+                 КФ итог = КФ категории + КФ доезда + КФ сложности + КФ локальной.
+  • «Нет АП»   — пользователь выбирает РФ (все округа) или конкретные округа,
+                 вводит кол-во точек. Используется суммарный КФ округа.
+
+Базовая ставка визита — одна на всё, хранится в settings.json.
+На экран выводится ТОЛЬКО итоговая стоимость проекта.
+"""
+
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -9,35 +23,37 @@ import base64
 import requests
 from datetime import datetime, date
 
-from reportlab.lib.pagesizes import A4
-from reportlab.lib import colors
-from reportlab.lib.styles import getSampleStyleSheet
-from reportlab.lib.units import mm
-from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.lib.fonts import addMapping
-
-
+# ==================== КОНСТАНТЫ ====================
 R_EARTH = 6371.0
 
-# ==================== ФАЙЛЫ-СПРАВОЧНИКИ ====================
-SPRAVOCHNIK_FILE = "spravochnik.json"
-REGION_RATES_FILE = "region_rates.json"
-KF_FILE = "kf.csv"
+SETTINGS_FILE = "settings.json"
 COEFFICIENTS_FILE = "coefficients.json"
+KF_FILE = "kf.csv"
+OKRUG_KF_FILE = "okrug_kf.json"
+SPRAVOCHNIK_FILE = "spravochnik.json"
 
-SPRAVOCHNIK_COLUMNS = ["Город", "Широта", "Долгота", "Население",
-                       "Градация", "Категория", "Область", "ФО", "СВЗ регион"]
-AP_COLUMNS = ["Город", "Область", "Кол-во визитов"]
-AP_TEMPLATE_ROWS = [
-    {"Город": "Москва", "Область": "Москва", "Кол-во визитов": 10},
-    {"Город": "", "Область": "Тверская область", "Кол-во визитов": 5},
+DEFAULT_SETTINGS = {"base_visit_rate": 0.0}
+DEFAULT_COEFFS = {"kf_category": {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.0}}
+
+OKRUGS = [
+    "ЦЕНТРАЛЬНЫЙ ФО",
+    "СЕВЕРО-ЗАПАДНЫЙ ФО",
+    "ПРИВОЛЖСКИЙ ФО",
+    "ЮЖНЫЙ ФО",
+    "СЕВЕРО-КАВКАЗСКИЙ ФО",
+    "УРАЛЬСКИЙ ФО",
+    "СИБИРСКИЙ ФО",
+    "ДАЛЬНЕВОСТОЧНЫЙ ФО",
+    "СНГ",
+    "КЦ",
 ]
 
-DEFAULT_COEFFS = {
-    "kf_category": {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.0},
-}
+AP_COLUMNS = ["Город", "Область", "Кол-во визитов"]
+
+SPRAVOCHNIK_COLUMNS = [
+    "Город", "Широта", "Долгота", "Население",
+    "Градация", "Категория", "Область", "ФО", "СВЗ регион",
+]
 
 GRAD_TO_CAT = {
     "миллионник": 1,
@@ -49,87 +65,168 @@ GRAD_TO_CAT = {
     "менее 10000": 6,
 }
 
-# Пороги «доезда» (км) — как в settlements-category
-THRESH_12 = 31   # НП 3-6 → НП 1,2
-THRESH_34 = 21   # НП 5-6 → НП 3,4
-THRESH_5 = 11    # НП 6   → НП 5
+# (Округ, Регион (полное имя), Регион short)
+REGION_TABLE = [
+    ("ЦЕНТРАЛЬНЫЙ ФО", "Москва", "MC"),
+    ("ЦЕНТРАЛЬНЫЙ ФО", "Московская область", "MS"),
+    ("ЦЕНТРАЛЬНЫЙ ФО", "Тверская область", "TV"),
+    ("ЦЕНТРАЛЬНЫЙ ФО", "Смоленская область", "SM"),
+    ("ЦЕНТРАЛЬНЫЙ ФО", "Калужская область", "KG"),
+    ("ЦЕНТРАЛЬНЫЙ ФО", "Брянская область", "BR"),
+    ("ЦЕНТРАЛЬНЫЙ ФО", "Тульская область", "TL"),
+    ("ЦЕНТРАЛЬНЫЙ ФО", "Орловская область", "OL"),
+    ("ЦЕНТРАЛЬНЫЙ ФО", "Рязанская область", "RZ"),
+    ("ЦЕНТРАЛЬНЫЙ ФО", "Владимирская область", "VL"),
+    ("ЦЕНТРАЛЬНЫЙ ФО", "Ивановская область", "IV"),
+    ("ЦЕНТРАЛЬНЫЙ ФО", "Костромская область", "KT"),
+    ("ЦЕНТРАЛЬНЫЙ ФО", "Ярославская область", "YS"),
+    ("ЦЕНТРАЛЬНЫЙ ФО", "Курская область", "KS"),
+    ("ЦЕНТРАЛЬНЫЙ ФО", "Белгородская область", "BL"),
+    ("ЦЕНТРАЛЬНЫЙ ФО", "Липецкая область", "LP"),
+    ("ЦЕНТРАЛЬНЫЙ ФО", "Воронежская область", "VR"),
+    ("ЦЕНТРАЛЬНЫЙ ФО", "Тамбовская область", "TB"),
+    ("СЕВЕРО-ЗАПАДНЫЙ ФО", "Санкт-Петербург (гор. фед. значения)", "LN"),
+    ("СЕВЕРО-ЗАПАДНЫЙ ФО", "Ленинградская область", "LN"),
+    ("СЕВЕРО-ЗАПАДНЫЙ ФО", "Новгородская область", "NG"),
+    ("СЕВЕРО-ЗАПАДНЫЙ ФО", "Псковская область", "PS"),
+    ("СЕВЕРО-ЗАПАДНЫЙ ФО", "Вологодская область", "VL"),
+    ("СЕВЕРО-ЗАПАДНЫЙ ФО", "Республика Карелия", "KI"),
+    ("СЕВЕРО-ЗАПАДНЫЙ ФО", "Мурманская область", "MM"),
+    ("СЕВЕРО-ЗАПАДНЫЙ ФО", "Архангельская область", "AR"),
+    ("СЕВЕРО-ЗАПАДНЫЙ ФО", "Ненецкий автономный округ (Архангелская обл.)", "NN"),
+    ("СЕВЕРО-ЗАПАДНЫЙ ФО", "Республика Коми", "KO"),
+    ("СЕВЕРО-ЗАПАДНЫЙ ФО", "Калининградская область", "KN"),
+    ("ПРИВОЛЖСКИЙ ФО", "Нижегородская область", "NZ"),
+    ("ПРИВОЛЖСКИЙ ФО", "Кировская область", "KV"),
+    ("ПРИВОЛЖСКИЙ ФО", "Республика Марий Эл", "ME"),
+    ("ПРИВОЛЖСКИЙ ФО", "Чувашская Республика", "CV"),
+    ("ПРИВОЛЖСКИЙ ФО", "Республика Мордовия", "MR"),
+    ("ПРИВОЛЖСКИЙ ФО", "Республика Татарстан", "TT"),
+    ("ПРИВОЛЖСКИЙ ФО", "Ульяновская область", "UL"),
+    ("ПРИВОЛЖСКИЙ ФО", "Пензенская область", "PZ"),
+    ("ПРИВОЛЖСКИЙ ФО", "Саратовская область", "SR"),
+    ("ПРИВОЛЖСКИЙ ФО", "Самарская область", "SA"),
+    ("ПРИВОЛЖСКИЙ ФО", "Пермский край", "PE"),
+    ("ПРИВОЛЖСКИЙ ФО", "Удмуртская Республика", "UD"),
+    ("ПРИВОЛЖСКИЙ ФО", "Республика Башкортостан", "BK"),
+    ("ПРИВОЛЖСКИЙ ФО", "Оренбургская область", "OB"),
+    ("ЮЖНЫЙ ФО", "Волгоградская область", "VG"),
+    ("ЮЖНЫЙ ФО", "Астраханская область", "AS"),
+    ("ЮЖНЫЙ ФО", "Республика Калмыкия", "KL"),
+    ("ЮЖНЫЙ ФО", "Ростовская область", "RO"),
+    ("ЮЖНЫЙ ФО", "Краснодарский край", "KD"),
+    ("ЮЖНЫЙ ФО", "Республика Адыгея", "AD"),
+    ("ЮЖНЫЙ ФО", "Республика Крым", "RK"),
+    ("ЮЖНЫЙ ФО", "Севастополь (гор. фед. значения)", "RK"),
+    ("СЕВЕРО-КАВКАЗСКИЙ ФО", "Ставропольский край", "ST"),
+    ("СЕВЕРО-КАВКАЗСКИЙ ФО", "Карачаево-Черкесская Республика", "KC"),
+    ("СЕВЕРО-КАВКАЗСКИЙ ФО", "Кабардино-Балкарская Республика", "KB"),
+    ("СЕВЕРО-КАВКАЗСКИЙ ФО", "Республика Северная Осетия - Алания", "NO"),
+    ("СЕВЕРО-КАВКАЗСКИЙ ФО", "Республика Ингушетия", "IN"),
+    ("СЕВЕРО-КАВКАЗСКИЙ ФО", "Республика Чечня", "CN"),
+    ("СЕВЕРО-КАВКАЗСКИЙ ФО", "Республика Дагестан", "DA"),
+    ("УРАЛЬСКИЙ ФО", "Свердловская область", "SV"),
+    ("УРАЛЬСКИЙ ФО", "Челябинская область", "CL"),
+    ("УРАЛЬСКИЙ ФО", "Курганская область", "KU"),
+    ("УРАЛЬСКИЙ ФО", "Тюменская область", "TY"),
+    ("УРАЛЬСКИЙ ФО", "Ханты-Мансийский автономный округ - Югра (Тюменская обл.)", "KM"),
+    ("УРАЛЬСКИЙ ФО", "Ямало-Ненецкий автономный округ (Тюменская обл.)", "YN"),
+    ("СИБИРСКИЙ ФО", "Омская область", "OM"),
+    ("СИБИРСКИЙ ФО", "Томская область", "TO"),
+    ("СИБИРСКИЙ ФО", "Новосибирская область", "NS"),
+    ("СИБИРСКИЙ ФО", "Кемеровская область", "KE"),
+    ("СИБИРСКИЙ ФО", "Алтайский край", "AL"),
+    ("СИБИРСКИЙ ФО", "Республика Алтай", "AL"),
+    ("СИБИРСКИЙ ФО", "Красноярский край", "KY"),
+    ("СИБИРСКИЙ ФО", "Республика Хакасия", "KK"),
+    ("СИБИРСКИЙ ФО", "Республика Тыва", "TU"),
+    ("СИБИРСКИЙ ФО", "Иркутская область", "IR"),
+    ("ДАЛЬНЕВОСТОЧНЫЙ ФО", "Республика Бурятия", "BU"),
+    ("ДАЛЬНЕВОСТОЧНЫЙ ФО", "Забайкальский край", "ZK"),
+    ("ДАЛЬНЕВОСТОЧНЫЙ ФО", "Республика Саха (Якутия)", "SK"),
+    ("ДАЛЬНЕВОСТОЧНЫЙ ФО", "Магаданская область", "MG"),
+    ("ДАЛЬНЕВОСТОЧНЫЙ ФО", "Чукотский автономный округ", "CK"),
+    ("ДАЛЬНЕВОСТОЧНЫЙ ФО", "Камчатский край", "KA"),
+    ("ДАЛЬНЕВОСТОЧНЫЙ ФО", "Амурская область", "AM"),
+    ("ДАЛЬНЕВОСТОЧНЫЙ ФО", "Еврейская автономная область", "YV"),
+    ("ДАЛЬНЕВОСТОЧНЫЙ ФО", "Хабаровский край", "KH"),
+    ("ДАЛЬНЕВОСТОЧНЫЙ ФО", "Приморский край", "PR"),
+    ("ДАЛЬНЕВОСТОЧНЫЙ ФО", "Сахалинская область", "SL"),
+    ("СНГ", "", "AA"),
+    ("СНГ", "", "BA"),
+    ("СНГ", "", "ER"),
+    ("СИБИРСКИЙ ФО", "", "GA"),
+    ("СНГ", "", "HM"),
+    ("КЦ", "", "KR"),
+    ("СЕВЕРО-ЗАПАДНЫЙ ФО", "", "VO"),
+    ("СНГ", "", "АА"),
+]
 
-# Таблица соответствия: Регион (область) → Регион short
-REGION_TO_SHORT = {
-    "МОСКВА": "MC", "МОСКОВСКАЯ ОБЛАСТЬ": "MS", "ТВЕРСКАЯ ОБЛАСТЬ": "TV",
-    "СМОЛЕНСКАЯ ОБЛАСТЬ": "SM", "КАЛУЖСКАЯ ОБЛАСТЬ": "KG", "БРЯНСКАЯ ОБЛАСТЬ": "BR",
-    "ТУЛЬСКАЯ ОБЛАСТЬ": "TL", "ОРЛОВСКАЯ ОБЛАСТЬ": "OL", "РЯЗАНСКАЯ ОБЛАСТЬ": "RZ",
-    "ВЛАДИМИРСКАЯ ОБЛАСТЬ": "VL", "ИВАНОВСКАЯ ОБЛАСТЬ": "IV", "КОСТРОМСКАЯ ОБЛАСТЬ": "KT",
-    "ЯРОСЛАВСКАЯ ОБЛАСТЬ": "YS", "КУРСКАЯ ОБЛАСТЬ": "KS", "БЕЛГОРОДСКАЯ ОБЛАСТЬ": "BL",
-    "ЛИПЕЦКАЯ ОБЛАСТЬ": "LP", "ВОРОНЕЖСКАЯ ОБЛАСТЬ": "VR", "ТАМБОВСКАЯ ОБЛАСТЬ": "TB",
-    "САНКТ-ПЕТЕРБУРГ (ГОР. ФЕД. ЗНАЧЕНИЯ)": "LN", "ЛЕНИНГРАДСКАЯ ОБЛАСТЬ": "LN",
-    "НОВГОРОДСКАЯ ОБЛАСТЬ": "NG", "ПСКОВСКАЯ ОБЛАСТЬ": "PS", "ВОЛОГОДСКАЯ ОБЛАСТЬ": "VL",
-    "РЕСПУБЛИКА КАРЕЛИЯ": "KI", "МУРМАНСКАЯ ОБЛАСТЬ": "MM", "АРХАНГЕЛЬСКАЯ ОБЛАСТЬ": "AR",
-    "НЕНЕЦКИЙ АВТОНОМНЫЙ ОКРУГ (АРХАНГЕЛСКАЯ ОБЛ.)": "NN", "РЕСПУБЛИКА КОМИ": "KO",
-    "КАЛИНИНГРАДСКАЯ ОБЛАСТЬ": "KN", "НИЖЕГОРОДСКАЯ ОБЛАСТЬ": "NZ", "КИРОВСКАЯ ОБЛАСТЬ": "KV",
-    "РЕСПУБЛИКА МАРИЙ ЭЛ": "ME", "ЧУВАШСКАЯ РЕСПУБЛИКА": "CV", "РЕСПУБЛИКА МОРДОВИЯ": "MR",
-    "РЕСПУБЛИКА ТАТАРСТАН": "TT", "УЛЬЯНОВСКАЯ ОБЛАСТЬ": "UL", "ПЕНЗЕНСКАЯ ОБЛАСТЬ": "PZ",
-    "САРАТОВСКАЯ ОБЛАСТЬ": "SR", "САМАРСКАЯ ОБЛАСТЬ": "SA", "ПЕРМСКИЙ КРАЙ": "PE",
-    "УДМУРТСКАЯ РЕСПУБЛИКА": "UD", "РЕСПУБЛИКА БАШКОРТОСТАН": "BK", "ОРЕНБУРГСКАЯ ОБЛАСТЬ": "OB",
-    "ВОЛГОГРАДСКАЯ ОБЛАСТЬ": "VG", "АСТРАХАНСКАЯ ОБЛАСТЬ": "AS", "РЕСПУБЛИКА КАЛМЫКИЯ": "KL",
-    "РОСТОВСКАЯ ОБЛАСТЬ": "RO", "КРАСНОДАРСКИЙ КРАЙ": "KD", "РЕСПУБЛИКА АДЫГЕЯ": "AD",
-    "РЕСПУБЛИКА КРЫМ": "RK", "СЕВАСТОПОЛЬ (ГОР. ФЕД. ЗНАЧЕНИЯ)": "RK",
-    "СТАВРОПОЛЬСКИЙ КРАЙ": "ST", "КАРАЧАЕВО-ЧЕРКЕССКАЯ РЕСПУБЛИКА": "KC",
-    "КАБАРДИНО-БАЛКАРСКАЯ РЕСПУБЛИКА": "KB",
-    "РЕСПУБЛИКА СЕВЕРНАЯ ОСЕТИЯ - АЛАНИЯ": "NO", "РЕСПУБЛИКА ИНГУШЕТИЯ": "IN",
-    "РЕСПУБЛИКА ЧЕЧНЯ": "CN", "РЕСПУБЛИКА ДАГЕСТАН": "DA", "СВЕРДЛОВСКАЯ ОБЛАСТЬ": "SV",
-    "ЧЕЛЯБИНСКАЯ ОБЛАСТЬ": "CL", "КУРГАНСКАЯ ОБЛАСТЬ": "KU", "ТЮМЕНСКАЯ ОБЛАСТЬ": "TY",
-    "ХАНТЫ-МАНСИЙСКИЙ АВТОНОМНЫЙ ОКРУГ - ЮГРА (ТЮМЕНСКАЯ ОБЛ.)": "KM",
-    "ЯМАЛО-НЕНЕЦКИЙ АВТОНОМНЫЙ ОКРУГ (ТЮМЕНСКАЯ ОБЛ.)": "YN",
-    "ОМСКАЯ ОБЛАСТЬ": "OM", "ТОМСКАЯ ОБЛАСТЬ": "TO", "НОВОСИБИРСКАЯ ОБЛАСТЬ": "NS",
-    "КЕМЕРОВСКАЯ ОБЛАСТЬ": "KE", "АЛТАЙСКИЙ КРАЙ": "AL", "РЕСПУБЛИКА АЛТАЙ": "AL",
-    "КРАСНОЯРСКИЙ КРАЙ": "KY", "РЕСПУБЛИКА ХАКАСИЯ": "KK", "РЕСПУБЛИКА ТЫВА": "TU",
-    "ИРКУТСКАЯ ОБЛАСТЬ": "IR", "РЕСПУБЛИКА БУРЯТИЯ": "BU", "ЗАБАЙКАЛЬСКИЙ КРАЙ": "ZK",
-    "РЕСПУБЛИКА САХА (ЯКУТИЯ)": "SK", "МАГАДАНСКАЯ ОБЛАСТЬ": "MG",
-    "ЧУКОТСКИЙ АВТОНОМНЫЙ ОКРУГ": "CK", "КАМЧАТСКИЙ КРАЙ": "KA", "АМУРСКАЯ ОБЛАСТЬ": "AM",
-    "ЕВРЕЙСКАЯ АВТОНОМНАЯ ОБЛАСТЬ": "YV", "ХАБАРОВСКИЙ КРАЙ": "KH", "ПРИМОРСКИЙ КРАЙ": "PR",
-    "САХАЛИНСКАЯ ОБЛАСТЬ": "SL",
-}
+# Производные индексы
+NAME_TO_SHORT = {}
+NAME_TO_OKRUG = {}
+SHORT_TO_OKRUG = {}
+for _okrug, _name, _short in REGION_TABLE:
+    if _name:
+        NAME_TO_SHORT[_name.strip().lower()] = _short.upper()
+        NAME_TO_OKRUG[_name.strip().lower()] = _okrug
+    if _short:
+        SHORT_TO_OKRUG.setdefault(_short.upper(), _okrug)
 
 
 # ==================== GITHUB API ====================
 def github_get_file(path):
     try:
         cfg = st.secrets["github"]
-        token, owner, repo = cfg["token"], cfg["owner"], cfg["repo"]
+        token = cfg["token"]
+        owner = cfg["owner"]
+        repo = cfg["repo"]
         branch = cfg.get("branch", "main")
     except Exception:
         return None, None
 
     url = f"https://api.github.com/repos/{owner}/{repo}/contents/{path}"
     params = {"ref": branch}
+
     content = None
     try:
-        r = requests.get(url, headers={"Authorization": f"token {token}",
-                                       "Accept": "application/vnd.github.raw"},
-                         params=params, timeout=60)
+        r = requests.get(
+            url,
+            headers={"Authorization": f"token {token}",
+                     "Accept": "application/vnd.github.raw"},
+            params=params,
+            timeout=60,
+        )
         if r.status_code == 200:
             content = r.content
     except Exception:
         pass
+
     if content is None:
         return None, None
 
     sha = None
     try:
-        r2 = requests.get(url, headers={"Authorization": f"token {token}"},
-                          params=params, timeout=15)
+        r2 = requests.get(
+            url,
+            headers={"Authorization": f"token {token}"},
+            params=params,
+            timeout=15,
+        )
         if r2.status_code == 200:
             sha = r2.json().get("sha")
     except Exception:
         pass
+
     return content, sha
 
 
 def github_put_file(path, content_bytes, commit_message):
     try:
         cfg = st.secrets["github"]
-        token, owner, repo = cfg["token"], cfg["owner"], cfg["repo"]
+        token = cfg["token"]
+        owner = cfg["owner"]
+        repo = cfg["repo"]
         branch = cfg.get("branch", "main")
     except Exception as e:
         return False, f"Нет настроек github in secrets: {e}"
@@ -137,6 +234,7 @@ def github_put_file(path, content_bytes, commit_message):
     url = f"https://api.github.com/repos/{owner}/{repo}/contents/{path}"
     headers = {"Authorization": f"token {token}"}
     params = {"ref": branch}
+
     sha = None
     try:
         r = requests.get(url, headers=headers, params=params, timeout=15)
@@ -145,11 +243,14 @@ def github_put_file(path, content_bytes, commit_message):
     except Exception:
         pass
 
-    payload = {"message": commit_message,
-               "content": base64.b64encode(content_bytes).decode("utf-8"),
-               "branch": branch}
+    payload = {
+        "message": commit_message,
+        "content": base64.b64encode(content_bytes).decode("utf-8"),
+        "branch": branch,
+    }
     if sha:
         payload["sha"] = sha
+
     try:
         r = requests.put(url, headers=headers, json=payload, timeout=30)
         if r.status_code in (200, 201):
@@ -163,22 +264,62 @@ def github_read_csv(path):
     content, _ = github_get_file(path)
     if content is None:
         return None
-    for enc in ("utf-8-sig", "cp1251"):
+    try:
+        return pd.read_csv(io.BytesIO(content), encoding="utf-8-sig")
+    except Exception:
         try:
-            return pd.read_csv(io.BytesIO(content), encoding=enc)
+            return pd.read_csv(io.BytesIO(content), encoding="cp1251")
         except Exception:
-            continue
-    return None
+            return None
 
 
-def github_read_json(path):
+def github_read_json(path, default):
     content, _ = github_get_file(path)
     if content is None:
-        return None
+        return default
     try:
         return json.loads(content.decode("utf-8"))
     except Exception:
-        return None
+        return default
+
+
+# ==================== ЗАГРУЗКА СПРАВОЧНИКОВ ====================
+def load_settings():
+    data = github_read_json(SETTINGS_FILE, dict(DEFAULT_SETTINGS))
+    try:
+        rate = float(data.get("base_visit_rate", 0.0))
+    except (ValueError, TypeError):
+        rate = 0.0
+    return {"base_visit_rate": rate}
+
+
+def load_coefficients():
+    data = github_read_json(COEFFICIENTS_FILE, dict(DEFAULT_COEFFS))
+    try:
+        cat = data.get("kf_category", {})
+        cat = {int(k): float(v) for k, v in cat.items()}
+    except Exception:
+        cat = dict(DEFAULT_COEFFS["kf_category"])
+    return {"kf_category": cat}
+
+
+def load_okrug_kf():
+    data = github_read_json(OKRUG_KF_FILE, {})
+    out = {}
+    if isinstance(data, dict):
+        for k, v in data.items():
+            try:
+                out[str(k)] = float(v)
+            except (ValueError, TypeError):
+                out[str(k)] = 0.0
+    return out
+
+
+def load_spravochnik():
+    data = github_read_json(SPRAVOCHNIK_FILE, [])
+    if isinstance(data, list) and data:
+        return pd.DataFrame(data)
+    return None
 
 
 # ==================== УТИЛИТЫ ====================
@@ -193,16 +334,6 @@ def squeeze(s):
     return re.sub(r"\s+", " ", str(s).strip())
 
 
-def find_col(df, target):
-    if target is None:
-        return None
-    target_norm = squeeze(target).lower()
-    for c in df.columns:
-        if squeeze(c).lower() == target_norm:
-            return c
-    return None
-
-
 def is_empty(v):
     if v is None:
         return True
@@ -213,8 +344,7 @@ def is_empty(v):
         pass
     if isinstance(v, (datetime, date)):
         return False
-    s = str(v).strip()
-    return s == "" or s == "-" or s == "—"
+    return squeeze(v) in ("", "-", "—")
 
 
 def to_float(v):
@@ -229,49 +359,276 @@ def to_float(v):
         pass
     if isinstance(v, (int, float, np.integer, np.floating)):
         return float(v)
-    s = str(v).strip()
-    if s == "" or s == "-" or s == "—":
+    s = squeeze(v)
+    if s in ("", "-", "—"):
         return np.nan
-    if s.endswith("%"):
-        s = s[:-1].strip()
-        try:
-            return float(s.replace(",", ".")) / 100.0
-        except (ValueError, TypeError):
-            return np.nan
+    s = s.replace(" ", "").replace(",", ".")
     try:
-        return float(s.replace(" ", "").replace(",", "."))
+        return float(s)
     except (ValueError, TypeError):
         return np.nan
 
 
-def population_to_gradation(pop):
-    if pop is None or pd.isna(pop):
+def find_col(df, target):
+    if target is None or df is None:
         return None
-    try:
-        pop = float(pop)
-    except (ValueError, TypeError):
-        return None
-    if pop >= 1_000_000:
-        return "миллионник"
-    if pop >= 500_000:
-        return "от 500 тыс. до 1 млн. человек"
-    if pop >= 250_000:
-        return "от 250 тыс. до 500 тыс. человек"
-    if pop >= 100_000:
-        return "от 100 тыс. до 250 тыс. человек"
-    if pop >= 50_000:
-        return "от 50 тыс. до 100 тыс"
-    if pop >= 10_000:
-        return "от 10 тыс. до 50 тыс"
-    return "менее 10000"
+    t = squeeze(target).lower()
+    for c in df.columns:
+        if squeeze(c).lower() == t:
+            return c
+    return None
 
 
-def gradation_to_category(grad):
-    if grad is None or pd.isna(grad):
-        return None
-    return GRAD_TO_CAT.get(str(grad).strip(), None)
+def region_short_of(value):
+    if is_empty(value):
+        return ""
+    s = squeeze(value)
+    low = s.lower()
+    if low in NAME_TO_SHORT:
+        return NAME_TO_SHORT[low]
+    return s.upper()
 
 
+# ==================== ГЕОМЕТРИЯ (взято из settlements-category) ====================
+def haversine_matrix(lat1, lon1, lat2, lon2):
+    lat1 = np.radians(np.asarray(lat1, dtype=float))[:, None]
+    lon1 = np.radians(np.asarray(lon1, dtype=float))[:, None]
+    lat2 = np.radians(np.asarray(lat2, dtype=float))[None, :]
+    lon2 = np.radians(np.asarray(lon2, dtype=float))[None, :]
+    dlat = lat2 - lat1
+    dlon = lon2 - lon1
+    a = np.sin(dlat / 2) ** 2 + np.cos(lat1) * np.cos(lat2) * np.sin(dlon / 2) ** 2
+    a = np.clip(a, 0, 1)
+    return 2 * R_EARTH * np.arcsin(np.sqrt(a))
+
+
+def compute_kf_doezd(lats, lons, cats):
+    """КФ доезда: 3-6 → 1-2 (<31 км), 5-6 → 3-4 (<21 км), 6 → 5 (<11 км).
+    При улучшении категории КФ доезда = 0.5, иначе 0."""
+    lats = np.asarray(lats, dtype=float)
+    lons = np.asarray(lons, dtype=float)
+    cats = np.asarray(cats, dtype=float)
+    n = len(lats)
+    kf = np.zeros(n)
+    if n == 0:
+        return kf
+    D = haversine_matrix(lats, lons, lats, lons)
+    for i in range(n):
+        c = cats[i]
+        if pd.isna(c):
+            continue
+        if c in (3, 4, 5, 6):
+            mask = np.isin(cats, [1, 2])
+            if mask.any() and D[i][mask].min() < 31:
+                kf[i] = 0.5
+                continue
+        if c in (5, 6):
+            mask = np.isin(cats, [3, 4])
+            if mask.any() and D[i][mask].min() < 21:
+                kf[i] = 0.5
+                continue
+        if c == 6:
+            mask = np.isin(cats, [5])
+            if mask.any() and D[i][mask].min() < 11:
+                kf[i] = 0.5
+                continue
+    return kf
+
+
+# ==================== ИНДЕКС СПРАВОЧНИКА ====================
+def build_sprav_index(sprav_df):
+    idx = {}
+    idx_city = {}
+    for _, r in sprav_df.iterrows():
+        city = squeeze(r.get("Город"))
+        if not city:
+            continue
+        reg = squeeze(r.get("Область"))
+        short = region_short_of(r.get("СВЗ регион"))
+        if not short:
+            short = region_short_of(reg)
+        rec = {
+            "Город": city,
+            "Область": reg,
+            "Широта": to_float(r.get("Широта")),
+            "Долгота": to_float(r.get("Долгота")),
+            "Категория": to_float(r.get("Категория")),
+            "short": short,
+        }
+        idx[(city.lower(), reg.lower())] = rec
+        idx.setdefault((city.lower(), short.lower()), rec)
+        idx_city.setdefault(city.lower(), rec)
+    return idx, idx_city
+
+
+def lookup_city(idx, idx_city, city, region):
+    c = squeeze(city).lower()
+    r = squeeze(region).lower()
+    if (c, r) in idx:
+        return idx[(c, r)]
+    rs = region_short_of(region).lower()
+    if (c, rs) in idx:
+        return idx[(c, rs)]
+    return idx_city.get(c)
+
+
+# ==================== РАСЧЁТ: ЕСТЬ АП ====================
+def calculate_ap(ap_df, sprav_df, coeffs, kf_df, base_rate):
+    warnings = []
+    idx, idx_city = build_sprav_index(sprav_df)
+
+    col_city = find_col(ap_df, "Город")
+    col_reg = find_col(ap_df, "Область")
+    col_vis = find_col(ap_df, "Кол-во визитов") or find_col(ap_df, "Количество визитов")
+
+    if col_city is None:
+        raise ValueError("В АП нет колонки «Город»")
+
+    rows = []
+    for _, r in ap_df.iterrows():
+        city = squeeze(r[col_city])
+        reg = squeeze(r[col_reg]) if col_reg else ""
+        vis = to_float(r[col_vis]) if col_vis else 1.0
+        if pd.isna(vis) or vis <= 0:
+            vis = 1.0
+
+        rec = lookup_city(idx, idx_city, city, reg)
+        if rec is None:
+            cat = 4.0
+            lat = lon = np.nan
+            short = region_short_of(reg)
+            warnings.append(f"«{city}» ({reg}) не найден в справочнике — присвоена категория 4")
+        else:
+            cat = rec["Категория"]
+            lat = rec["Широта"]
+            lon = rec["Долгота"]
+            short = rec["short"] or region_short_of(reg)
+            if pd.isna(cat):
+                cat = 4.0
+                warnings.append(f"«{city}» ({reg}) без категории — присвоена категория 4")
+
+        rows.append({
+            "Город": city, "Область": reg, "short": short,
+            "lat": lat, "lon": lon, "cat": cat, "visits": vis,
+        })
+
+    detail = pd.DataFrame(rows)
+    if len(detail) == 0:
+        return 0.0, detail, warnings
+
+    # КФ доезда (геометрия, только по точкам с координатами)
+    kf_doezd = np.zeros(len(detail))
+    valid = detail["lat"].notna() & detail["lon"].notna() & detail["cat"].notna()
+    if valid.any():
+        sub = detail[valid]
+        kf_doezd[valid.values] = compute_kf_doezd(
+            sub["lat"].values, sub["lon"].values, sub["cat"].values
+        )
+    detail["КФ доезда"] = kf_doezd
+
+    # КФ сложности / локальной по «Регион short»
+    kf_sl, kf_lk = {}, {}
+    if kf_df is not None and len(kf_df) > 0:
+        col_reg = (find_col(kf_df, "Сценарий (идентификатор)*")
+                   or find_col(kf_df, "Сценарий (идентификатор)")
+                   or kf_df.columns[0])
+        col_sl = (find_col(kf_df, "КФ сложности по типу регионов")
+                  or find_col(kf_df, "КФ сложности"))
+        col_lk = (find_col(kf_df, "КФ локальной сложности")
+                  or find_col(kf_df, "КФ локальной"))
+        for _, rr in kf_df.iterrows():
+            key = squeeze(rr[col_reg]).upper()
+            if not key:
+                continue
+            if col_sl:
+                v = to_float(rr[col_sl])
+                kf_sl[key] = v if not pd.isna(v) else 0.0
+            if col_lk:
+                v = to_float(rr[col_lk])
+                kf_lk[key] = v if not pd.isna(v) else 0.0
+
+    kf_cat_settings = coeffs["kf_category"]
+    detail["КФ категории"] = detail["cat"].apply(
+        lambda c: kf_cat_settings.get(int(c), 0.0) if not pd.isna(c) else 0.0
+    )
+    detail["КФ сложности"] = detail["short"].apply(lambda s: kf_sl.get(str(s).upper(), 0.0))
+    detail["КФ локальной"] = detail["short"].apply(lambda s: kf_lk.get(str(s).upper(), 0.0))
+
+    detail["КФ итог"] = (
+        detail["КФ категории"] + detail["КФ доезда"]
+        + detail["КФ сложности"] + detail["КФ локальной"]
+    ).round(4)
+
+    detail["Стоимость"] = (base_rate * detail["КФ итог"] * detail["visits"]).round(2)
+    total = float(detail["Стоимость"].sum())
+    return total, detail, warnings
+
+
+# ==================== РАСЧЁТ: НЕТ АП ====================
+def calculate_no_ap(selected_okrugs, points_map, okrug_kf, base_rate):
+    rows = []
+    total = 0.0
+    for okrug in selected_okrugs:
+        pts = float(points_map.get(okrug, 0) or 0)
+        kf = float(okrug_kf.get(okrug, 0.0))
+        cost = base_rate * kf * pts
+        total += cost
+        rows.append({
+            "Округ": okrug,
+            "Кол-во точек": pts,
+            "Суммарный КФ": kf,
+            "Стоимость": round(cost, 2),
+        })
+    return float(total), pd.DataFrame(rows)
+
+
+# ==================== PDF ====================
+def register_unicode_font():
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
+        "DejaVuSans.ttf",
+    ]
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    for p in candidates:
+        if os.path.exists(p):
+            try:
+                pdfmetrics.registerFont(TTFont("DejaVu", p))
+                return "DejaVu"
+            except Exception:
+                continue
+    return "Helvetica"
+
+
+def build_project_pdf(price, scenario):
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    font = register_unicode_font()
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=A4)
+    width, height = A4
+
+    c.setFont(font, 16)
+    c.drawString(50, height - 70, "Карточка проекта")
+    c.setFont(font, 11)
+    c.drawString(50, height - 100, f"Сценарий: {scenario}")
+    c.drawString(50, height - 120, f"Дата: {datetime.now().strftime('%d.%m.%Y %H:%M')}")
+
+    c.setFont(font, 14)
+    c.drawString(50, height - 170, "Стоимость проекта:")
+    c.setFont(font, 22)
+    c.drawString(50, height - 205, f"{price:,.2f} руб".replace(",", " "))
+
+    c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
+# ==================== ФАЙЛЫ (утилиты) ====================
 def read_any(f):
     raw = f.read()
     name = f.name.lower()
@@ -300,352 +657,152 @@ def df_to_csv_bytes(df):
     return buf.getvalue()
 
 
-def df_to_excel_bytes(df, sheet="Лист1"):
-    buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-        df.to_excel(writer, sheet_name=sheet, index=False)
-    return buf.getvalue()
+def template_ap_bytes():
+    df = pd.DataFrame([{"Город": "Москва", "Область": "Московская область", "Кол-во визитов": 1}])
+    return df_to_csv_bytes(df)
 
 
-# ==================== ГЕОМЕТРИЯ (как в settlements-category) ====================
-def haversine_matrix(lat1, lon1, lat2, lon2):
-    lat1 = np.radians(np.asarray(lat1, dtype=float))[:, None]
-    lon1 = np.radians(np.asarray(lon1, dtype=float))[:, None]
-    lat2 = np.radians(np.asarray(lat2, dtype=float))[None, :]
-    lon2 = np.radians(np.asarray(lon2, dtype=float))[None, :]
-    dlat = lat2 - lat1
-    dlon = lon2 - lon1
-    a = np.sin(dlat / 2) ** 2 + np.cos(lat1) * np.cos(lat2) * np.sin(dlon / 2) ** 2
-    a = np.clip(a, 0, 1)
-    return 2 * R_EARTH * np.arcsin(np.sqrt(a))
-
-
-# ==================== ЗАГРУЗКА СПРАВОЧНИКОВ ====================
-def load_coefficients():
-    data = github_read_json(COEFFICIENTS_FILE)
-    if data:
-        try:
-            cat = data.get("kf_category", {})
-            return {"kf_category": {int(k): float(v) for k, v in cat.items()}}
-        except Exception:
-            pass
-    return dict(DEFAULT_COEFFS)
-
-
-def load_region_rates():
-    data = github_read_json(REGION_RATES_FILE)
-    if isinstance(data, dict):
-        return {str(k).strip().upper(): float(v) for k, v in data.items()}
-    return {}
-
-
-def load_kf():
-    df = github_read_csv(KF_FILE)
-    if df is None:
-        return {}
-    col_reg = (find_col(df, "Сценарий (идентификатор)*")
-               or find_col(df, "Сценарий (идентификатор)") or df.columns[0])
-    col_sl = find_col(df, "КФ сложности по типу регионов") or find_col(df, "КФ сложности")
-    col_lk = find_col(df, "КФ локальной сложности") or find_col(df, "КФ локальной")
-    result = {}
-    for _, r in df.iterrows():
-        reg = squeeze(r[col_reg]).upper()
-        if not reg:
-            continue
-        sl = to_float(r[col_sl]) if col_sl else 0.0
-        lk = to_float(r[col_lk]) if col_lk else 0.0
-        result[reg] = {"slozhnosti": 0.0 if pd.isna(sl) else float(sl),
-                       "lokal": 0.0 if pd.isna(lk) else float(lk)}
-    return result
-
-
-def load_spravochnik():
-    data = github_read_json(SPRAVOCHNIK_FILE)
-    if isinstance(data, list):
-        try:
-            return pd.DataFrame(data)
-        except Exception:
-            pass
-    return pd.DataFrame(columns=SPRAVOCHNIK_COLUMNS)
-
-
-def build_city_index(df):
-    """(город, область)->record и город->record."""
-    by_cr, by_c = {}, {}
-    if df is None or len(df) == 0:
-        return by_cr, by_c
-    c_city = find_col(df, "Город") or df.columns[0]
-    c_reg = find_col(df, "Область")
-    c_lat = find_col(df, "Широта")
-    c_lon = find_col(df, "Долгота")
-    c_cat = find_col(df, "Категория")
-    c_pop = find_col(df, "Население")
-    c_short = find_col(df, "СВЗ регион") or find_col(df, "Регион short")
-
-    for _, r in df.iterrows():
-        city = squeeze(r[c_city]).lower()
-        if not city:
-            continue
-        reg = squeeze(r[c_reg]).lower() if c_reg else ""
-
-        cat = None
-        if c_cat is not None and not is_empty(r[c_cat]):
-            cat = to_float(r[c_cat])
-        elif c_pop is not None and not is_empty(r[c_pop]):
-            cat = gradation_to_category(population_to_gradation(to_float(r[c_pop])))
-        cat = int(cat) if (cat is not None and not pd.isna(cat)) else None
-
-        rec = {
-            "lat": to_float(r[c_lat]) if c_lat is not None else np.nan,
-            "lon": to_float(r[c_lon]) if c_lon is not None else np.nan,
-            "cat": cat,
-            "short": squeeze(r[c_short]).upper() if c_short is not None else "",
-        }
-        if reg:
-            by_cr.setdefault((city, reg), rec)
-        by_c.setdefault(city, rec)
-    return by_cr, by_c
-
-
-# ==================== КФ ДОЕЗДА (как в settlements-category) ====================
-def compute_doezd(rows):
-    """rows: список dict с ключами idx, city, region, lat, lon, base_cat, has_coords."""
-    pool = [r for r in rows if r.get("has_coords") and r.get("base_cat") is not None]
-
-    city_cat = {}
-    for r in pool:
-        key = (squeeze(r["city"]).lower(), squeeze(r["region"]).lower())
-        city_cat.setdefault(key, r["base_cat"])
-
-    def subset(cats):
-        return [r for r in pool if r["base_cat"] in cats]
-
-    g12, g34, g5 = subset([1, 2]), subset([3, 4]), subset([5])
-    g3456, g56, g6 = subset([3, 4, 5, 6]), subset([5, 6]), subset([6])
-
-    def nearest(src, tgt):
-        m = {}
-        if not src or not tgt:
-            return m
-        D = haversine_matrix([r["lat"] for r in src], [r["lon"] for r in src],
-                             [r["lat"] for r in tgt], [r["lon"] for r in tgt])
-        idx = D.argmin(axis=1)
-        for i, r in enumerate(src):
-            j = int(idx[i])
-            m[r["idx"]] = (tgt[j]["city"], tgt[j]["region"], float(D[i, j]))
-        return m
-
-    n12, n34, n5 = nearest(g3456, g12), nearest(g56, g34), nearest(g6, g5)
-
-    for r in rows:
-        base_cat = r.get("base_cat")
-        cat_new = base_cat
-        matched = None
-        i = r["idx"]
-
-        if i in n12 and n12[i][2] < THRESH_12:
-            matched = (n12[i][0], n12[i][1])
-        elif i in n34 and n34[i][2] < THRESH_34:
-            matched = (n34[i][0], n34[i][1])
-        elif i in n5 and n5[i][2] < THRESH_5:
-            matched = (n5[i][0], n5[i][1])
-
-        if matched is not None:
-            key = (squeeze(matched[0]).lower(), squeeze(matched[1]).lower())
-            c = city_cat.get(key)
-            cat_new = c if c is not None else base_cat
-
-        if cat_new is not None and base_cat is not None and cat_new < base_cat:
-            cat_with_kf = cat_new + 0.5
-        else:
-            cat_with_kf = cat_new
-
-        r["cat_new"] = cat_new
-        r["kf_doezd"] = (cat_with_kf - cat_new) if (cat_new is not None) else 0.0
-
-
-# ==================== PDF ====================
-def register_unicode_font():
-    reg_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-    bold_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-    if os.path.exists(reg_path):
-        try:
-            pdfmetrics.registerFont(TTFont("DejaVu", reg_path))
-            if os.path.exists(bold_path):
-                pdfmetrics.registerFont(TTFont("DejaVu-Bold", bold_path))
-                addMapping("DejaVu", 1, 0, "DejaVu-Bold")
-                return "DejaVu", "DejaVu-Bold"
-            addMapping("DejaVu", 1, 0, "DejaVu")
-            return "DejaVu", "DejaVu"
-        except Exception:
-            pass
-    return "Helvetica", "Helvetica-Bold"
-
-
-def build_project_pdf(title, meta_lines, header, rows, total_label, total_value):
-    font_reg, font_bold = register_unicode_font()
-    buf = io.BytesIO()
-    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=15 * mm, rightMargin=15 * mm,
-                            topMargin=15 * mm, bottomMargin=15 * mm)
-    styles = getSampleStyleSheet()
-    styles["Title"].fontName = font_bold
-    styles["Normal"].fontName = font_reg
-    styles["Heading2"].fontName = font_bold
-
-    elements = [Paragraph(title, styles["Title"])]
-    for line in meta_lines:
-        elements.append(Paragraph(line, styles["Normal"]))
-    elements.append(Spacer(1, 6 * mm))
-
-    table = Table([header] + rows, repeatRows=1)
-    table.setStyle(TableStyle([
-        ("FONTNAME", (0, 0), (-1, -1), font_reg),
-        ("FONTNAME", (0, 0), (-1, 0), font_bold),
-        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#2E5AAC")),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("FONTSIZE", (0, 0), (-1, -1), 8),
-        ("GRID", (0, 0), (-1, -1), 0.4, colors.grey),
-        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F2F5FA")]),
-    ]))
-    elements.append(table)
-    elements.append(Spacer(1, 6 * mm))
-    elements.append(Paragraph(f"<b>{total_label}: {total_value}</b>", styles["Heading2"]))
-    doc.build(elements)
-    return buf.getvalue()
-
-
-def ap_template_excel_bytes():
-    return df_to_excel_bytes(pd.DataFrame(AP_TEMPLATE_ROWS, columns=AP_COLUMNS), "АП")
-
-
-def spravochnik_template_excel_bytes():
-    return df_to_excel_bytes(pd.DataFrame(columns=SPRAVOCHNIK_COLUMNS), "Справочник")
-
-
-def money(x):
-    return f"{x:,.2f} руб.".replace(",", " ")
+def template_sprav_bytes():
+    df = pd.DataFrame([{c: "" for c in SPRAVOCHNIK_COLUMNS}])
+    return df_to_csv_bytes(df)
 
 
 # ==================== UI ====================
-st.set_page_config(page_title="Адресная программа — стоимость проекта", layout="wide")
-st.title("Расчёт стоимости проекта «Адресная программа»")
+st.set_page_config(page_title="Стоимость проекта", layout="wide")
+st.title("Калькулятор стоимости проекта")
 
+# Кэш данных
+if "settings" not in st.session_state:
+    st.session_state["settings"] = load_settings()
 if "coeffs" not in st.session_state:
     st.session_state["coeffs"] = load_coefficients()
-if "region_rates" not in st.session_state:
-    st.session_state["region_rates"] = load_region_rates()
-if "kf_map" not in st.session_state:
-    st.session_state["kf_map"] = load_kf()
-if "spravochnik_df" not in st.session_state:
-    st.session_state["spravochnik_df"] = load_spravochnik()
+if "okrug_kf" not in st.session_state:
+    st.session_state["okrug_kf"] = load_okrug_kf()
+if "sprav_df" not in st.session_state:
+    _sp = load_spravochnik()
+    if _sp is not None:
+        st.session_state["sprav_df"] = _sp
+if "kf_df" not in st.session_state:
+    _kf = github_read_csv(KF_FILE)
+    if _kf is not None:
+        st.session_state["kf_df"] = _kf
 
-tab_main, tab_settings = st.tabs(["Калькулятор", "⚙ Настройки"])
+tab_main, tab_settings = st.tabs(["🧮 Калькулятор", "⚙ Настройки"])
 
-
-# ==================== НАСТРОЙКИ ====================
+# ==================== ВКЛАДКА НАСТРОЙКИ ====================
 with tab_settings:
-    st.markdown("## Настройки калькулятора")
+    st.markdown("## Настройки")
 
-    # --- Справочник городов ---
-    st.markdown("### Справочник городов (НП)")
-    spr_df = st.session_state["spravochnik_df"]
-    if len(spr_df):
-        st.success(f"✅ Загружен: {len(spr_df)} строк")
+    # --- Базовая ставка визита ---
+    st.markdown("### Базовая ставка визита")
+    cur_rate = float(st.session_state["settings"].get("base_visit_rate", 0.0))
+    new_rate = st.number_input(
+        "Базовая ставка визита, руб",
+        min_value=0.0, value=cur_rate, step=1.0, format="%.2f",
+        key="settings_base_rate",
+    )
+    if st.button("💾 Сохранить базовую ставку"):
+        payload = json.dumps({"base_visit_rate": float(new_rate)},
+                             ensure_ascii=False, indent=2).encode("utf-8")
+        ok, msg = github_put_file(SETTINGS_FILE, payload, "Update settings.json")
+        if ok:
+            st.session_state["settings"] = {"base_visit_rate": float(new_rate)}
+            st.success("Сохранено")
+        else:
+            st.error(f"Ошибка: {msg}")
+
+    st.markdown("---")
+
+    # --- Справочник НП ---
+    st.markdown("### Справочник НП (spravochnik.json)")
+    if "sprav_df" in st.session_state:
+        st.success(f"✅ Загружен: {len(st.session_state['sprav_df'])} строк")
     else:
         st.warning("❌ Не загружен")
-    st.download_button("⬇ Скачать шаблон справочника (Excel)",
-                       spravochnik_template_excel_bytes(),
-                       "spravochnik_template.xlsx",
-                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    spr_file = st.file_uploader(
-        "Загрузите справочник НП (Excel/CSV): " + ", ".join(SPRAVOCHNIK_COLUMNS),
-        type=["xlsx", "xls", "csv"], key="spr_file")
-    if spr_file is not None and st.button("💾 Сохранить справочник в GitHub"):
-        df_new = read_any(spr_file)
-        records = json.loads(df_new.to_json(orient="records", force_ascii=False))
-        ok, msg = github_put_file(SPRAVOCHNIK_FILE,
-                                  json.dumps(records, ensure_ascii=False, indent=2).encode("utf-8"),
-                                  "Update spravochnik.json")
-        if ok:
-            st.session_state["spravochnik_df"] = df_new
-            st.success(f"Сохранено: {len(df_new)} строк")
-            st.rerun()
-        else:
-            st.error(f"Ошибка: {msg}")
+    up_sp = st.file_uploader("Загрузите справочник НП (JSON/CSV/Excel)",
+                             type=["json", "csv", "xlsx", "xls"], key="up_sp")
+    if up_sp is not None:
+        if st.button("💾 Сохранить справочник НП"):
+            if up_sp.name.lower().endswith(".json"):
+                try:
+                    data = json.loads(up_sp.read().decode("utf-8"))
+                    df_new = pd.DataFrame(data)
+                except Exception as e:
+                    st.error(f"Ошибка чтения JSON: {e}")
+                    df_new = None
+            else:
+                df_new = read_any(up_sp)
+            if df_new is not None:
+                payload = json.dumps(
+                    df_new.to_dict(orient="records"), ensure_ascii=False, indent=2
+                ).encode("utf-8")
+                ok, msg = github_put_file(SPRAVOCHNIK_FILE, payload, "Update spravochnik.json")
+                if ok:
+                    st.session_state["sprav_df"] = df_new
+                    st.success(f"Сохранено: {len(df_new)} строк")
+                else:
+                    st.error(f"Ошибка: {msg}")
 
     st.markdown("---")
 
-    # --- Базовые ставки визитов ---
-    st.markdown("### Базовые ставки визитов по регионам")
-    rates = st.session_state["region_rates"]
-    if rates:
-      st.success(f"✅ Загружено: {len(rates)}")
-    else:
-      st.warning("❌ Не загружено")
-    rates_file = st.file_uploader(
-        "Загрузите справочник ставок (Excel/CSV: «Регион» / «Регион short», «Базовая ставка»)",
-        type=["xlsx", "xls", "csv"], key="rates_file")
-    if rates_file is not None and st.button("💾 Сохранить ставки в GitHub"):
-        df = read_any(rates_file)
-        c_reg = find_col(df, "Регион short") or find_col(df, "Регион") or df.columns[0]
-        c_rate = (find_col(df, "Базовая ставка") or find_col(df, "Ставка")
-                  or (df.columns[1] if len(df.columns) > 1 else None))
-        data = {}
-        for _, r in df.iterrows():
-            reg = squeeze(r[c_reg]).upper()
-            rate = to_float(r[c_rate]) if c_rate is not None else np.nan
-            if reg:
-                data[reg] = 0.0 if pd.isna(rate) else float(rate)
-        ok, msg = github_put_file(REGION_RATES_FILE,
-                                  json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"),
-                                  "Update region_rates.json")
-        if ok:
-            st.session_state["region_rates"] = data
-            st.success(f"Сохранено: {len(data)}")
-            st.rerun()
-        else:
-            st.error(f"Ошибка: {msg}")
-
-    st.markdown("---")
-
-    # --- КФ по регионам ---
-    st.markdown("### КФ по регионам (сложности, локальной)")
-    kf_df = github_read_csv(KF_FILE)
-    if kf_df is not None:
-        st.success(f"✅ Загружен: {len(kf_df)} строк")
+    # --- КФ сложности / локальной (по регионам) ---
+    st.markdown("### КФ сложности и локальной по регионам (kf.csv)")
+    if "kf_df" in st.session_state:
+        st.success(f"✅ Загружен: {len(st.session_state['kf_df'])} строк")
     else:
         st.warning("❌ Не загружен")
-    kf_file = st.file_uploader(
-        "Загрузите КФ (Excel/CSV): «Сценарий (идентификатор)*», "
-        "«КФ сложности по типу регионов», «КФ локальной сложности»",
-        type=["xlsx", "xls", "csv"], key="kf_file")
-    if kf_file is not None and st.button("💾 Сохранить КФ в GitHub"):
-        kf_new = read_any(kf_file)
-        ok, msg = github_put_file(KF_FILE, df_to_csv_bytes(kf_new), "Update kf.csv")
-        if ok:
-            st.session_state["kf_map"] = load_kf()
-            st.success(f"Сохранено: {len(kf_new)} строк")
-            st.rerun()
-        else:
-            st.error(f"Ошибка: {msg}")
+    up_kf = st.file_uploader("Загрузите kf.csv (CSV/Excel)",
+                             type=["csv", "xlsx", "xls"], key="up_kf")
+    if up_kf is not None:
+        if st.button("💾 Сохранить kf.csv"):
+            kf_new = read_any(up_kf)
+            ok, msg = github_put_file(KF_FILE, df_to_csv_bytes(kf_new), "Update kf.csv")
+            if ok:
+                st.session_state["kf_df"] = kf_new
+                st.success(f"Сохранено: {len(kf_new)} строк")
+            else:
+                st.error(f"Ошибка: {msg}")
 
     st.markdown("---")
 
-    # --- КФ категории ---
-    st.markdown("### КФ категории")
+    # --- Суммарные КФ округов ---
+    st.markdown("### Суммарный КФ округов (okrug_kf.json)")
+    up_ok = st.file_uploader("Загрузите okrug_kf.json",
+                             type=["json"], key="up_ok")
+    if up_ok is not None:
+        if st.button("💾 Сохранить okrug_kf.json"):
+            try:
+                data = json.loads(up_ok.read().decode("utf-8"))
+                payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+                ok, msg = github_put_file(OKRUG_KF_FILE, payload, "Update okrug_kf.json")
+                if ok:
+                    st.session_state["okrug_kf"] = load_okrug_kf()
+                    st.success("Сохранено")
+                else:
+                    st.error(f"Ошибка: {msg}")
+            except Exception as e:
+                st.error(f"Ошибка чтения JSON: {e}")
+
+    st.markdown("---")
+
+    # --- Коэффициенты КФ категории ---
+    st.markdown("### КФ категории (coefficients.json)")
     kf_cat = st.session_state["coeffs"]["kf_category"]
     new_kf_cat = {}
     for cat in range(1, 7):
-        new_kf_cat[cat] = round(st.slider(
-            f"Категория {cat}", min_value=0.0, max_value=2.0, step=0.05,
-            value=float(kf_cat.get(cat, 0.0)), key=f"kf_cat_{cat}"), 2)
-    if st.button("💾 Сохранить коэффициенты в GitHub"):
-        payload = {"kf_category": {str(k): v for k, v in new_kf_cat.items()}}
-        ok, msg = github_put_file(COEFFICIENTS_FILE,
-                                  json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
-                                  "Update coefficients.json")
+        val = st.number_input(
+            f"Категория {cat}",
+            min_value=0.0, max_value=5.0, step=0.05,
+            value=float(kf_cat.get(cat, 0.0)),
+            key=f"settings_kf_cat_{cat}",
+        )
+        new_kf_cat[cat] = round(val, 2)
+    if st.button("💾 Сохранить КФ категории"):
+        payload = json.dumps(
+            {"kf_category": {str(k): v for k, v in new_kf_cat.items()}},
+            ensure_ascii=False, indent=2
+        ).encode("utf-8")
+        ok, msg = github_put_file(COEFFICIENTS_FILE, payload, "Update coefficients.json")
         if ok:
             st.session_state["coeffs"] = {"kf_category": new_kf_cat}
             st.success("Сохранено")
@@ -653,219 +810,101 @@ with tab_settings:
             st.error(f"Ошибка: {msg}")
 
     st.markdown("---")
+    st.markdown("### Шаблоны")
+    c1, c2 = st.columns(2)
+    with c1:
+        st.download_button("⬇ Шаблон АП (CSV)", template_ap_bytes(),
+                           "ap_template.csv", "text/csv")
+    with c2:
+        st.download_button("⬇ Шаблон справочника НП (CSV)", template_sprav_bytes(),
+                           "spravochnik_template.csv", "text/csv")
+
+    st.markdown("---")
     st.markdown("### Статус в GitHub")
-    if st.button("🔄 Обновить статус"):
-        for k in ["coeffs", "region_rates", "kf_map", "spravochnik_df"]:
-            st.session_state.pop(k, None)
-        st.rerun()
-    if st.button("📋 Показать статус файлов"):
-        for fname in [SPRAVOCHNIK_FILE, REGION_RATES_FILE, KF_FILE, COEFFICIENTS_FILE]:
-            content, _ = github_get_file(fname)
-            if content is not None:
-                st.caption(f"✅ {fname} — {len(content)} байт")
-            else:
-                st.caption(f"❌ {fname} — не найден")
-
-
-# ==================== КАЛЬКУЛЯТОР ====================
-def lookup_rate(rates, short, region):
-    if short and short.upper() in rates:
-        return rates[short.upper()]
-    if region and region.upper() in rates:
-        return rates[region.upper()]
-    return None
-
-
-with tab_main:
-    st.markdown("### Шаг 1. Наличие адресной программы (АП)")
-    has_ap = st.radio("Есть ли адресная программа?", ["Есть АП", "Нет АП"],
-                      horizontal=True, key="has_ap")
-
-    coeffs = st.session_state["coeffs"]
-    region_rates = st.session_state["region_rates"]
-    kf_map = st.session_state["kf_map"]
-    by_cr, by_c = build_city_index(st.session_state["spravochnik_df"])
-
-    # ---------- ВЕТКА: ЕСТЬ АП (Шаги 2-4, 6) ----------
-    if has_ap == "Есть АП":
-        st.markdown("### Шаг 2. Загрузка шаблона АП")
-        st.caption("Шаблон: «Город», «Область», «Кол-во визитов». Скачивание не обязательно.")
-        st.download_button("⬇ Скачать шаблон АП (Excel)", ap_template_excel_bytes(),
-                           "address_program_template.xlsx",
-                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-
-        ap_file = st.file_uploader("Загрузите заполненный шаблон АП (Excel/CSV)",
-                                   type=["xlsx", "xls", "csv"], key="ap_file")
-
-        if ap_file is not None and st.button("2️⃣ Рассчитать стоимость проекта"):
-            ap_df = read_any(ap_file)
-            c_city, c_reg, c_vis = (find_col(ap_df, "Город"),
-                                    find_col(ap_df, "Область"),
-                                    find_col(ap_df, "Кол-во визитов"))
-            missing = [n for n, c in [("Город", c_city), ("Область", c_reg),
-                                      ("Кол-во визитов", c_vis)] if c is None]
-            if missing:
-                st.error(f"В файле АП нет колонок: {missing}")
-            else:
-                warnings, rows, stop = [], [], False
-
-                for i, r in ap_df.iterrows():
-                    city = squeeze(r[c_city])
-                    region = squeeze(r[c_reg])
-                    visits = to_float(r[c_vis])
-                    visits = 0.0 if pd.isna(visits) else visits
-
-                    rec, base_cat, short = None, None, ""
-                    # --- Шаг 3 / Шаг 4 ---
-                    if city:
-                        rec = by_cr.get((city.lower(), region.lower()))
-                        if rec is None:
-                            rec = by_c.get(city.lower())
-                        if rec is not None:
-                            base_cat = rec["cat"]
-                            short = rec["short"] or REGION_TO_SHORT.get(region.upper(), "")
-                        else:
-                            warnings.append(f"Строка {i + 2}: город «{city}» не найден "
-                                            f"в справочнике — присвоена категория 4")
-                            base_cat = 4
-                            short = REGION_TO_SHORT.get(region.upper(), "")
-                    else:
-                        if region:
-                            warnings.append(f"Строка {i + 2}: не заполнен «Город», "
-                                            f"есть «Область» — присвоена категория 4")
-                            base_cat = 4
-                            short = REGION_TO_SHORT.get(region.upper(), "")
-                        else:
-                            st.error("Расчёт остановлен: в АП есть строка без «Город» "
-                                     "и без «Область».")
-                            stop = True
-                            break
-
-                    if base_cat is None:
-                        base_cat = 4
-
-                    lat = rec["lat"] if rec is not None else np.nan
-                    lon = rec["lon"] if rec is not None else np.nan
-                    has_coords = (not pd.isna(lat)) and (not pd.isna(lon))
-
-                    rows.append({"idx": len(rows), "city": city, "region": region,
-                                 "visits": visits, "base_cat": base_cat, "short": short,
-                                 "lat": lat, "lon": lon, "has_coords": has_coords})
-
-                if not stop and rows:
-                    # --- КФ доезда (геометрия) ---
-                    compute_doezd(rows)
-
-                    result = []
-                    for r in rows:
-                        short = r["short"]
-                        kf = kf_map.get(short.upper(), {"slozhnosti": 0.0, "lokal": 0.0})
-                        cat_for_kf = r["cat_new"] if r["cat_new"] is not None else r["base_cat"]
-                        kf_cat = coeffs["kf_category"].get(int(cat_for_kf), 0.0)
-                        kf_itog = kf_cat + r["kf_doezd"] + kf["slozhnosti"] + kf["lokal"]
-
-                        rate = lookup_rate(region_rates, short, r["region"])
-                        if rate is None:
-                            rate = 0.0
-                            warnings.append(f"Регион «{r['region'] or short}»: не найдена базовая ставка")
-
-                        cost_visit = rate * kf_itog
-                        row_cost = cost_visit * r["visits"]
-
-                        result.append({
-                            "Город": r["city"], "Область": r["region"],
-                            "Кол-во визитов": int(r["visits"]) if float(r["visits"]).is_integer() else r["visits"],
-                            "Регион short": short,
-                            "Категория": r["base_cat"], "Категория new": r["cat_new"],
-                            "КФ категории": round(kf_cat, 4),
-                            "КФ доезда": round(r["kf_doezd"], 4),
-                            "КФ сложности": round(kf["slozhnosti"], 4),
-                            "КФ локальной сложности": round(kf["lokal"], 4),
-                            "КФ итог": round(kf_itog, 4),
-                            "Базовая ставка": round(rate, 2),
-                            "Стоимость визита": round(cost_visit, 2),
-                            "Стоимость по строке": round(row_cost, 2),
-                        })
-
-                    res_df = pd.DataFrame(result)
-                    total = float(res_df["Стоимость по строке"].sum())
-
-                    pdf_rows = [[str(x["Город"]), str(x["Область"]), str(x["Кол-во визитов"]),
-                                 str(x["Категория"]), str(x["Категория new"]),
-                                 f"{x['КФ итог']:.4f}", f"{x['Базовая ставка']:.2f}",
-                                 f"{x['Стоимость визита']:.2f}", f"{x['Стоимость по строке']:.2f}"]
-                                for x in result]
-                    pdf_bytes = build_project_pdf(
-                        "Карточка проекта «Адресная программа»",
-                        [f"Дата: {datetime.now():%d.%m.%Y %H:%M}", f"Строк: {len(res_df)}"],
-                        ["Город", "Область", "Визитов", "Кат.", "Кат.new",
-                         "КФ итог", "Ставка", "Стоим. визита", "Стоим. строки"],
-                        pdf_rows, "Стоимость проекта", money(total))
-
-                    st.session_state["ap_result"] = res_df
-                    st.session_state["ap_warnings"] = warnings
-                    st.session_state["ap_total"] = total
-                    st.session_state["ap_pdf"] = pdf_bytes
-                    st.session_state["ap_excel"] = df_to_excel_bytes(res_df, "Стоимость")
-
-        if "ap_result" in st.session_state:
-            res_df = st.session_state["ap_result"]
-            for w in st.session_state.get("ap_warnings", []):
-                st.warning(w)
-            st.markdown("### Результат расчёта (Шаг 6)")
-            st.dataframe(res_df, use_container_width=True, hide_index=True)
-            st.markdown(f"## Стоимость проекта: **{money(st.session_state['ap_total'])}**")
-            st.download_button("⬇ Скачать карточку проекта (PDF)",
-                               st.session_state["ap_pdf"], "project_card.pdf", "application/pdf")
-            st.download_button("⬇ Скачать результат (Excel)",
-                               st.session_state["ap_excel"], "project_price.xlsx",
-                               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-
-    # ---------- ВЕТКА: НЕТ АП (Шаг 5) ----------
-    else:
-        st.markdown("### Шаг 5. Расчёт стоимости проекта без АП")
-        if not region_rates:
-            st.info("Нет справочника базовых ставок. Зайдите в «⚙ Настройки».")
+    for fname in [SETTINGS_FILE, COEFFICIENTS_FILE, KF_FILE, OKRUG_KF_FILE, SPRAVOCHNIK_FILE]:
+        content, sha = github_get_file(fname)
+        if content is not None:
+            st.caption(f"✅ {fname} — {len(content)} байт")
         else:
-            options = sorted(region_rates.keys())
-            selected = st.multiselect("Выберите регионы", options=options, key="no_ap_regions")
-            if selected:
-                st.markdown("Укажите количество точек (1 точка = 1 визит):")
-                inputs = []
-                for reg in selected:
-                    pts = st.number_input(f"Кол-во точек — {reg}", min_value=0, step=1,
-                                          value=0, key=f"pts_{reg}")
-                    inputs.append((reg, region_rates[reg], pts))
+            st.caption(f"❌ {fname} — не найден")
 
-                if st.button("1️⃣ Рассчитать стоимость проекта"):
-                    result = [{"Регион": reg, "Базовая ставка визита": round(rate, 2),
-                               "Кол-во точек": int(pts), "Стоимость": round(rate * pts, 2)}
-                              for reg, rate, pts in inputs]
-                    res_df = pd.DataFrame(result)
-                    total = float(res_df["Стоимость"].sum())
-                    total_visits = int(res_df["Кол-во точек"].sum())
+# ==================== ВКЛАДКА КАЛЬКУЛЯТОР ====================
+with tab_main:
+    base_rate = float(st.session_state["settings"].get("base_visit_rate", 0.0))
+    if base_rate <= 0:
+        st.warning("Базовая ставка визита не задана. Укажите её во вкладке «⚙ Настройки».")
 
-                    pdf_rows = [[str(x["Регион"]), f"{x['Базовая ставка визита']:.2f}",
-                                 str(x["Кол-во точек"]), f"{x['Стоимость']:.2f}"] for x in result]
-                    pdf_bytes = build_project_pdf(
-                        "Карточка проекта «Адресная программа» (без АП)",
-                        [f"Дата: {datetime.now():%d.%m.%Y %H:%M}", f"Регионов: {len(res_df)}",
-                         f"Сумма визитов: {total_visits}"],
-                        ["Регион", "Базовая ставка", "Кол-во точек", "Стоимость"],
-                        pdf_rows, "Стоимость проекта", money(total))
+    scenario = st.radio("Сценарий", ["Есть АП", "Нет АП"], horizontal=True)
 
-                    st.session_state["noap_result"] = res_df
-                    st.session_state["noap_total"] = total
-                    st.session_state["noap_pdf"] = pdf_bytes
-                    st.session_state["noap_excel"] = df_to_excel_bytes(res_df, "Стоимость")
+    # ---------- Есть АП ----------
+    if scenario == "Есть АП":
+        st.markdown("### Загрузите АП")
+        st.caption("Колонки: Город, Область, Кол-во визитов")
+        ap_file = st.file_uploader("АП (Excel/CSV)", type=["xlsx", "xls", "csv"], key="ap_file")
 
-            if "noap_result" in st.session_state:
-                res_df = st.session_state["noap_result"]
-                st.markdown("### Результат расчёта (Шаг 5)")
-                st.dataframe(res_df, use_container_width=True, hide_index=True)
-                st.markdown(f"## Стоимость проекта: **{money(st.session_state['noap_total'])}**")
-                st.download_button("⬇ Скачать карточку проекта (PDF)",
-                                   st.session_state["noap_pdf"], "project_card.pdf", "application/pdf")
-                st.download_button("⬇ Скачать результат (Excel)",
-                                   st.session_state["noap_excel"], "project_price.xlsx",
-                                   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        sprav_df = st.session_state.get("sprav_df")
+        if sprav_df is None:
+            st.info("Справочник НП не загружен. Зайдите в «⚙ Настройки».")
+
+        if ap_file is not None and sprav_df is not None and base_rate > 0:
+            if st.button("1️⃣ Рассчитать стоимость проекта"):
+                with st.spinner("Считаем..."):
+                    ap_df = read_any(ap_file)
+                    try:
+                        total, detail, warnings = calculate_ap(
+                            ap_df, sprav_df,
+                            st.session_state["coeffs"],
+                            st.session_state.get("kf_df"),
+                            base_rate,
+                        )
+                        st.session_state["result_total"] = total
+                        st.session_state["result_scenario"] = "Есть АП"
+                        st.session_state["result_warnings"] = warnings
+                    except ValueError as e:
+                        st.error(f"Ошибка: {e}")
+
+        if "result_total" in st.session_state and st.session_state.get("result_scenario") == "Есть АП":
+            st.markdown("## Стоимость проекта")
+            st.markdown(f"# {st.session_state['result_total']:,.2f} руб".replace(",", " "))
+            pdf = build_project_pdf(st.session_state["result_total"], "Есть АП")
+            st.download_button("⬇ Скачать карточку проекта (PDF)", pdf,
+                               "project_card.pdf", "application/pdf")
+            warns = st.session_state.get("result_warnings", [])
+            if warns:
+                with st.expander(f"⚠ Предупреждения ({len(warns)})"):
+                    for w in warns:
+                        st.write(f"• {w}")
+
+    # ---------- Нет АП ----------
+    else:
+        st.markdown("### Выбор округов")
+        mode = st.radio("Что считаем", ["РФ (все округа)", "Выбрать округа"], horizontal=True)
+
+        if mode == "РФ (все округа)":
+            selected = list(OKRUGS)
+        else:
+            selected = st.multiselect("Округа", OKRUGS, default=[])
+
+        okrug_kf = st.session_state.get("okrug_kf", {})
+        points_map = {}
+        if selected:
+            st.markdown("### Кол-во точек по округам")
+            for ok in selected:
+                points_map[ok] = st.number_input(
+                    f"{ok} — кол-во точек",
+                    min_value=0, value=0, step=1, key=f"pts_{ok}",
+                )
+
+        if selected and base_rate > 0:
+            if st.button("2️⃣ Рассчитать стоимость проекта"):
+                total, detail = calculate_no_ap(selected, points_map, okrug_kf, base_rate)
+                st.session_state["result_total"] = total
+                st.session_state["result_scenario"] = "Нет АП"
+                st.session_state["result_warnings"] = []
+
+        if "result_total" in st.session_state and st.session_state.get("result_scenario") == "Нет АП":
+            st.markdown("## Стоимость проекта")
+            st.markdown(f"# {st.session_state['result_total']:,.2f} руб".replace(",", " "))
+            pdf = build_project_pdf(st.session_state["result_total"], "Нет АП")
+            st.download_button("⬇ Скачать карточку проекта (PDF)", pdf,
+                               "project_card.pdf", "application/pdf")
